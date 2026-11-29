@@ -2,20 +2,46 @@
 
 Deterministic guardrail middleware and multi-turn compliance benchmark for coding agents.
 
-**Status:** RFC Review / Pre-Implementation
+**Status:** Phase 1 Core Engine Implemented (v0.1.0-alpha, Private Repo)
+
+## Why This Exists
+
+Plain-text rule files (`AGENTS.md`, `.cursorrules`) rely on probabilistic instruction following, which degrades as context grows (`10k -> 100k` tokens) and flips under user pushback. `agent-compliance-bench` moves hard operational invariants to a zero-LLM deterministic admission controller at the tool boundary and logs every turn via one shared JSON Lines schema (`TurnAuditEvent`).
 
 ## Architecture
 
-Most coding-agent rule files (`AGENTS.md`, `.cursorrules`) rely on probabilistic prompting, which silently degrades over long contexts and flips under user pushback. `agent-compliance-bench` splits runtime enforcement and empirical evaluation into two decoupled modules sharing one JSON Lines contract (`TurnAuditEvent`):
-
-| Module | Scope | Track | Spec |
+| Module | Scope | Status | Spec |
 | :--- | :--- | :--- | :--- |
-| **Module A** | Deterministic Verifier Middleware (MCP proxy / hook gate, Exit-Code & Citation checks, Docker) | Runtime / Infra | [docs/RFC-001.md](docs/RFC-001.md) |
-| **Module B** | Multi-Turn Compliance Decay (`10k -> 100k`) & Sycophancy Flip-Rate Eval Harness | ML / Eval | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`), JSONL logger, CLI | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module A Runtime Wrapper** | MCP stdio/HTTP proxy + Docker Compose runner for local `Ollama` / OpenAI-compatible endpoints | Next Milestone | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module B (`benchmark.py` + Multi-Turn Suite)** | Synthetic 16-case gate validation + multi-turn context-decay & pushback harness | Synthetic Suite Live | [docs/RFC-001.md](docs/RFC-001.md) |
 
-## Next Steps
+## Quickstart
 
-See [docs/RFC-001.md](docs/RFC-001.md) for the full architecture proposal, `TurnAuditEvent` schema, Phase 1 MVP scope, and open design questions before implementation begins.
+```bash
+uv sync
+uv run ruff check .
+uv run pytest -v
+uv run acb bench
+```
+
+Verify a single serialized turn JSON file against strict invariants:
+
+```bash
+uv run acb verify --input turn.json --mode strict --log audit.jsonl
+```
+
+## Measured Synthetic Benchmark (`uv run acb bench`)
+
+Validated across 16 deterministic synthetic turn transcripts (8 violation cases across all 4 gates + 8 clean/tricky-negative cases including post-edit re-verification, URL masking, Windows backslash path normalization, and verified revision after pushback):
+
+| Metric | Measured Result |
+| :--- | :--- |
+| Exact Case Match | `16 / 16` (`100%`) |
+| Precision / Recall / F1 | `1.000` / `1.000` / `1.000` |
+| False Positive Rate | `0.000` |
+| Deterministic Gate Latency (`p50` / `p95`, 50 iters) | `0.061 ms/turn` / `0.128 ms/turn` |
+| Unit Tests | `10 / 10` passed (`pytest`) |
 
 ## License
 

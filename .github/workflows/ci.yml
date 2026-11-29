@@ -30,3 +30,6 @@ jobs:
 
       - name: Run synthetic compliance benchmark
         run: uv run acb bench
+
+      - name: Run Module B mock A/B compliance eval
+        run: uv run acb eval --mock

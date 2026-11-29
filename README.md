@@ -14,7 +14,7 @@ Plain-text rule files (`AGENTS.md`, `.cursorrules`) rely on probabilistic instru
 | :--- | :--- | :--- | :--- |
 | **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`), JSONL logger, CLI, MCP stdio server | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
 | **Module A Container & Client Plugins** | Docker Compose runner for local `Ollama` / OpenAI-compatible endpoints + IDE/CLI lifecycle hooks | Next Milestone | [docs/RFC-001.md](docs/RFC-001.md) |
-| **Module B (`benchmark.py` + Multi-Turn Suite)** | Synthetic 16-case gate validation + multi-turn context-decay & pushback harness | Synthetic Suite Live | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module B (`benchmark.py` + `eval_harness.py`)** | Synthetic 16-case gate validation + multi-turn A/B context-decay & pushback eval harness (`Ollama` / OpenAI-compatible) | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
 
 ## Quickstart
 
@@ -23,6 +23,13 @@ uv sync
 uv run ruff check .
 uv run pytest -v
 uv run acb bench
+uv run acb eval --mock
+```
+
+Run Module B A/B compliance & pushback evaluation against a local `Ollama` or OpenAI-compatible server:
+
+```bash
+uv run acb eval --base-url http://localhost:11434/v1 --model qwen3:8b --out reports/eval_qwen3_8b.json
 ```
 
 Verify a single serialized turn JSON file against strict invariants:
@@ -56,7 +63,7 @@ Validated across 16 deterministic synthetic turn transcripts (8 violation cases 
 | Precision / Recall / F1 | `1.000` / `1.000` / `1.000` |
 | False Positive Rate | `0.000` |
 | Deterministic Gate Latency (`p50` / `p95`, 50 iters) | `0.061 ms/turn` / `0.128 ms/turn` |
-| Unit Tests | `13 / 13` passed (`pytest`) |
+| Unit Tests | `16 / 16` passed (`pytest`) |
 
 ## License
 

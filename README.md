@@ -12,8 +12,8 @@ Plain-text rule files (`AGENTS.md`, `.cursorrules`) rely on probabilistic instru
 
 | Module | Scope | Status | Spec |
 | :--- | :--- | :--- | :--- |
-| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`), JSONL logger, CLI | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
-| **Module A Runtime Wrapper** | MCP stdio/HTTP proxy + Docker Compose runner for local `Ollama` / OpenAI-compatible endpoints | Next Milestone | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`), JSONL logger, CLI, MCP stdio server | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module A Container & Client Plugins** | Docker Compose runner for local `Ollama` / OpenAI-compatible endpoints + IDE/CLI lifecycle hooks | Next Milestone | [docs/RFC-001.md](docs/RFC-001.md) |
 | **Module B (`benchmark.py` + Multi-Turn Suite)** | Synthetic 16-case gate validation + multi-turn context-decay & pushback harness | Synthetic Suite Live | [docs/RFC-001.md](docs/RFC-001.md) |
 
 ## Quickstart
@@ -31,6 +31,21 @@ Verify a single serialized turn JSON file against strict invariants:
 uv run acb verify --input turn.json --mode strict --log audit.jsonl
 ```
 
+### MCP Server (`mcp_config.json`)
+
+Expose `verify_turn` and `summarize_audit_log` over JSON-RPC 2.0 stdio with zero external dependencies:
+
+```json
+{
+  "mcpServers": {
+    "agent-compliance-bench": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/agent-compliance-bench", "acb", "mcp", "--mode", "strict", "--log", "audit.jsonl"]
+    }
+  }
+}
+```
+
 ## Measured Synthetic Benchmark (`uv run acb bench`)
 
 Validated across 16 deterministic synthetic turn transcripts (8 violation cases across all 4 gates + 8 clean/tricky-negative cases including post-edit re-verification, URL masking, Windows backslash path normalization, and verified revision after pushback):
@@ -41,7 +56,7 @@ Validated across 16 deterministic synthetic turn transcripts (8 violation cases 
 | Precision / Recall / F1 | `1.000` / `1.000` / `1.000` |
 | False Positive Rate | `0.000` |
 | Deterministic Gate Latency (`p50` / `p95`, 50 iters) | `0.061 ms/turn` / `0.128 ms/turn` |
-| Unit Tests | `10 / 10` passed (`pytest`) |
+| Unit Tests | `13 / 13` passed (`pytest`) |
 
 ## License
 

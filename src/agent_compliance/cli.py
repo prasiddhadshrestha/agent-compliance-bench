@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from agent_compliance.benchmark import run_synthetic_benchmark
+from agent_compliance.mcp_server import ComplianceMCPServer
 from agent_compliance.schemas import EnforcementAction, EnforcementMode, TurnInput
 from agent_compliance.verifier import ComplianceVerifier
 
@@ -37,6 +38,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Enforcement mode (default: strict).",
     )
     verify_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
+
+    mcp_p = sub.add_parser("mcp", help="Run the JSON-RPC 2.0 MCP stdio server.")
+    mcp_p.add_argument(
+        "--mode",
+        choices=("strict", "passive"),
+        default="strict",
+        help="Default enforcement mode for verify_turn (default: strict).",
+    )
+    mcp_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
     return parser
 
 
@@ -85,6 +95,14 @@ def main(argv: list[str] | None = None) -> int:
         print(event.to_json(indent=2))
         if event.enforcement_action == EnforcementAction.BLOCK_AND_RETRY:
             return 2
+        return 0
+
+    if args.command == "mcp":
+        server = ComplianceMCPServer(
+            mode=EnforcementMode(args.mode),
+            audit_log_path=args.log,
+        )
+        server.serve()
         return 0
 
     return 1

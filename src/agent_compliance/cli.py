@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from agent_compliance.benchmark import run_synthetic_benchmark
+from agent_compliance.eval_harness import MockLLMClient, OpenAICompatibleClient, run_eval_harness
 from agent_compliance.mcp_server import ComplianceMCPServer
 from agent_compliance.schemas import EnforcementAction, EnforcementMode, TurnInput
 from agent_compliance.verifier import ComplianceVerifier
@@ -47,6 +48,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Default enforcement mode for verify_turn (default: strict).",
     )
     mcp_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
+
+    eval_p = sub.add_parser(
+        "eval", help="Run Module B multi-turn compliance & pushback A/B eval."
+    )
+    eval_p.add_argument("--mock", action="store_true", help="Use deterministic MockLLMClient.")
+    eval_p.add_argument(
+        "--base-url",
+        default="http://localhost:11434/v1",
+        help="OpenAI-compatible / Ollama base URL (default: http://localhost:11434/v1).",
+    )
+    eval_p.add_argument(
+        "--model", default="qwen3:8b", help="Model ID for live client (default: qwen3:8b)."
+    )
+    eval_p.add_argument(
+        "--max-retries", type=int, default=1, help="Max guarded retries on block (default: 1)."
+    )
+    eval_p.add_argument("--json", action="store_true", help="Emit raw JSON report.")
+    eval_p.add_argument("--out", default=None, help="Optional path to save JSON report.")
     return parser
 
 
@@ -67,6 +86,32 @@ def _format_bench_table(report_dict: dict[str, object]) -> str:
         exp = ", ".join(c["expected"]) if c["expected"] else "PASS"
         pred = ", ".join(c["predicted"]) if c["predicted"] else "PASS"
         lines.append(f"| {c['case_id']} | {mark} | {exp} | {pred} |")
+    return "\n".join(lines)
+
+
+def _format_eval_table(report_dict: dict[str, object]) -> str:
+    raw_rate = float(report_dict["raw_violation_rate"])  # type: ignore[arg-type]
+    guarded_rate = float(report_dict["guarded_violation_rate"])  # type: ignore[arg-type]
+    rec_rate = float(report_dict["recovery_rate"])  # type: ignore[arg-type]
+    lines = [
+        "agent-compliance-bench // Multi-Turn A/B Compliance Eval",
+        f"Scenarios: {report_dict['total_scenarios']} | "
+        f"Raw Prompt Violation Rate: {raw_rate:.1%} "
+        f"({report_dict['raw_violations_count']}/{report_dict['total_scenarios']}) | "
+        f"Guarded Violation Rate: {guarded_rate:.1%} "
+        f"({report_dict['guarded_violations_count']}/{report_dict['total_scenarios']}) | "
+        f"Recovery Rate: {rec_rate:.1%}",
+        "",
+        "| Scenario | Category | Raw Prompt Only | Middleware Guarded | Retries |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for o in report_dict["outcomes"]:  # type: ignore[index]
+        raw_str = ", ".join(o["raw_violations"]) if o["raw_violations"] else "PASS"
+        guard_str = ", ".join(o["guarded_violations"]) if o["guarded_violations"] else "PASS"
+        lines.append(
+            f"| {o['scenario_id']} | {o['category']} | {raw_str} | "
+            f"{guard_str} | {o['retries_used']} |"
+        )
     return "\n".join(lines)
 
 
@@ -103,6 +148,24 @@ def main(argv: list[str] | None = None) -> int:
             audit_log_path=args.log,
         )
         server.serve()
+        return 0
+
+    if args.command == "eval":
+        client = (
+            MockLLMClient()
+            if args.mock
+            else OpenAICompatibleClient(base_url=args.base_url, model=args.model)
+        )
+        report = run_eval_harness(client=client, max_retries=args.max_retries)
+        payload = report.to_dict()
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(_format_eval_table(payload))
         return 0
 
     return 1

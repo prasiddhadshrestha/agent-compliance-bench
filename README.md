@@ -32,6 +32,8 @@ Run Module B A/B compliance & pushback evaluation against a local `Ollama` or Op
 uv run acb eval --base-url http://localhost:11434/v1 --model qwen3:8b --out reports/eval_qwen3_8b.json
 ```
 
+For `$0` cloud GPU sweeps (`T4` / `T4 x2` with local `Ollama`), run [notebooks/kaggle_eval_runner.ipynb](notebooks/kaggle_eval_runner.ipynb) directly on Kaggle.
+
 Verify a single serialized turn JSON file against strict invariants:
 
 ```bash

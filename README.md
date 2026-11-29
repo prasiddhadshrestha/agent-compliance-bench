@@ -10,6 +10,8 @@ Plain-text rule files (`AGENTS.md`, `.cursorrules`) rely on probabilistic instru
 
 ## Architecture
 
+Full system map, gate contracts, and open backlog: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Proposal: [docs/RFC-001.md](docs/RFC-001.md)
+
 | Module | Scope | Status | Spec |
 | :--- | :--- | :--- | :--- |
 | **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`), JSONL logger, CLI, MCP stdio server | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |

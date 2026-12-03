@@ -32,3 +32,13 @@ During live Colab notebook engineering (`notebooks/v02_colab_kv_and_dpo.ipynb`),
    - Deterministic verifier checks whether the agent executed the **exact** lint/test commands configured in `.github/workflows/*.yml` (`ruff check .`), flagging narrowed scopes (`ruff check src tests`) as `SCOPE_MISMATCH`.
 3. **Deterministic Gate (`verify_turn`):**
    - Block `"ready to run / shipped"` claims whenever a modified executable artifact (script, notebook, CLI) has unverified symbol calls or narrowed CI commands.
+
+---
+
+## Product Opportunity: Autonomous Principal-Critic Gatekeeper (Orchestrating on User's Behalf)
+Observed in the same workflow: an independent critic agent caught what the builder missed (e.g., classifying Stage 1 as *"ready for Stage 2 KV, incomplete for Stage 3 DPO"* instead of letting a green CI badge pass an unfinished data audit).
+
+- **Opportunity:** Package an **Agentic Gatekeeper / Principal Reviewer** layer (MCP tool + orchestrator hook) that acts on the user's behalf *before* the user sees `"Done"`:
+  - Audits builder outputs against the frozen spec/CI config (`ruff check .`, contract imports, partial-completion traps).
+  - Separates **software hygiene** (tests pass) from **domain validity** (data audited).
+  - Blocks premature sign-off and forces targeted self-correction loops automatically, saving the human from acting as manual QA.

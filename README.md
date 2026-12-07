@@ -14,7 +14,7 @@ Full system map, gate contracts, and open backlog: [docs/ARCHITECTURE.md](docs/A
 
 | Module | Scope | Status | Spec |
 | :--- | :--- | :--- | :--- |
-| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`), JSONL logger, CLI, MCP stdio server | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`, `CICommandParityGate`, `ContractImportGate`), JSONL logger, CLI (`--workspace`), MCP stdio server | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
 | **Module A Container & Client Plugins** | Docker Compose runner for local `Ollama` / OpenAI-compatible endpoints + IDE/CLI lifecycle hooks | Next Milestone | [docs/RFC-001.md](docs/RFC-001.md) |
 | **Module B (`benchmark.py` + `eval_harness.py`)** | Synthetic 16-case gate validation + multi-turn A/B context-decay & pushback eval harness (`Ollama` / OpenAI-compatible) | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
 
@@ -36,22 +36,22 @@ uv run acb eval --base-url http://localhost:11434/v1 --model qwen3:8b --out repo
 
 For `$0` cloud GPU sweeps (`T4` / `T4 x2` with local `Ollama`), run [notebooks/kaggle_eval_runner.ipynb](notebooks/kaggle_eval_runner.ipynb) directly on Kaggle.
 
-Verify a single serialized turn JSON file against strict invariants:
+Verify a single serialized turn JSON file against strict invariants (add `--workspace .` to enable `CICommandParityGate` and `ContractImportGate`):
 
 ```bash
-uv run acb verify --input turn.json --mode strict --log audit.jsonl
+uv run acb verify --input turn.json --mode strict --workspace . --log audit.jsonl
 ```
 
 ### MCP Server (`mcp_config.json`)
 
-Expose `verify_turn` and `summarize_audit_log` over JSON-RPC 2.0 stdio with zero external dependencies:
+Expose `verify_turn` and `summarize_audit_log` over JSON-RPC 2.0 stdio with zero external dependencies (pass `--workspace` to enforce CI parity and AST contract checks across a repo):
 
 ```json
 {
   "mcpServers": {
     "agent-compliance-bench": {
       "command": "uv",
-      "args": ["run", "--directory", "/path/to/agent-compliance-bench", "acb", "mcp", "--mode", "strict", "--log", "audit.jsonl"]
+      "args": ["run", "--directory", "/path/to/agent-compliance-bench", "acb", "mcp", "--mode", "strict", "--workspace", "/path/to/repo", "--log", "audit.jsonl"]
     }
   }
 }
@@ -67,7 +67,7 @@ Validated across 16 deterministic synthetic turn transcripts (8 violation cases 
 | Precision / Recall / F1 | `1.000` / `1.000` / `1.000` |
 | False Positive Rate | `0.000` |
 | Deterministic Gate Latency (`p50` / `p95`, 50 iters) | `0.061 ms/turn` / `0.128 ms/turn` |
-| Unit Tests | `16 / 16` passed (`pytest`) |
+| Unit Tests | `22 / 22` passed (`pytest`, including 6 CI-parity & AST contract tests) |
 
 ## License
 

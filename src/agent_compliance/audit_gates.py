@@ -51,6 +51,8 @@ class CIRequirement:
         "required", "always", "success", "conditional_release", "unresolved"
     ] = "required"
     raw_condition: str = ""
+    preceding_commands: tuple[tuple[str, str | None], ...] = ()
+    preceding_status_opaque: bool = False
 
 
 def _find_pass_or_ready_claims(text: str) -> list[str]:
@@ -92,7 +94,7 @@ def _split_shell_chain(block: str) -> list[str]:
 
 
 def _is_compound_shell_command(raw_cmd: str) -> bool:
-    """Return True if raw_cmd contains unquoted compound shell operators or newlines."""
+    """Return True if raw_cmd contains unquoted compound operators, redirection, or subshells."""
     cmd = raw_cmd.strip()
     if not cmd:
         return False
@@ -116,12 +118,19 @@ def _is_compound_shell_command(raw_cmd: str) -> bool:
         elif ch == '"' and not in_single:
             in_double = not in_double
         elif not in_single and not in_double:
-            if ch in (";", "|", "&", "\n", "\r", "`"):
+            if ch in (";", "|", "&", "<", ">", "\n", "\r", "`"):
                 return True
             if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
                 return True
         i += 1
     return False
+
+
+_RELEASE_CONDITION_PATTERNS = (
+    re.compile(r"^startswith\(\s*github\.ref\s*,\s*['\"]refs/tags/['\"]\s*\)$"),
+    re.compile(r"^github\.ref_type\s*==\s*['\"]tag['\"]$"),
+    re.compile(r"^github\.event_name\s*==\s*['\"]release['\"]$"),
+)
 
 
 def _classify_ci_condition(
@@ -132,12 +141,12 @@ def _classify_ci_condition(
     expr = raw_if.strip()
     if expr.startswith("${{") and expr.endswith("}}"):
         expr = expr[3:-2].strip()
-    low = expr.lower()
+    low = " ".join(expr.lower().split())
     if low == "always()":
         return "always"
     if low == "success()":
         return "success"
-    if "refs/tags/" in low or "event_name == 'release'" in low or 'event_name == "release"' in low:
+    if any(pat.match(low) for pat in _RELEASE_CONDITION_PATTERNS):
         return "conditional_release"
     return "unresolved"
 
@@ -150,15 +159,29 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
 
     reqs: list[CIRequirement] = []
     seen_keys: set[tuple[str, str | None, str]] = set()
+    job_preceding_cmds: list[tuple[str, str | None]] = []
+    job_has_opaque_preceding = False
 
-    def _flush_step(step_if: str, step_wd: str | None, step_runs: list[str]) -> None:
-        if not step_runs:
+    def _flush_step(
+        step_if: str,
+        step_wd: str | None,
+        step_runs: list[str],
+        step_has_uses: bool,
+    ) -> None:
+        nonlocal job_has_opaque_preceding
+        if not step_runs and not step_has_uses:
+            return
+        if step_has_uses and not step_runs:
+            job_has_opaque_preceding = True
             return
         cond_kind = _classify_ci_condition(step_if)
+        step_opaque = False
+        step_verified_cmds: list[tuple[str, str | None]] = []
         for raw_block in step_runs:
             for sub in _split_shell_chain(raw_block):
                 norm = _normalize_cmd(sub)
                 if _is_verify_command(norm):
+                    step_verified_cmds.append((norm, step_wd))
                     key = (norm, step_wd, cond_kind)
                     if key not in seen_keys:
                         seen_keys.add(key)
@@ -168,8 +191,21 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
                                 working_directory=step_wd,
                                 condition_kind=cond_kind,
                                 raw_condition=step_if,
+                                preceding_commands=tuple(job_preceding_cmds),
+                                preceding_status_opaque=job_has_opaque_preceding,
                             )
                         )
+                elif norm:
+                    step_opaque = True
+
+        step_clean = not step_opaque and not step_has_uses
+        if step_clean and (
+            cond_kind in ("required", "always")
+            or (cond_kind == "success" and not job_has_opaque_preceding)
+        ):
+            job_preceding_cmds.extend(step_verified_cmds)
+        else:
+            job_has_opaque_preceding = True
 
     files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
     for wf_file in files:
@@ -177,7 +213,10 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
         step_if = ""
         step_wd: str | None = None
         step_runs: list[str] = []
+        step_has_uses = False
         step_indent: int | None = None
+        job_preceding_cmds = []
+        job_has_opaque_preceding = False
         idx = 0
         while idx < len(lines):
             line = lines[idx]
@@ -188,17 +227,26 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
             indent = len(line) - len(line.lstrip(" "))
             if re.match(r"^\s*-\s+[A-Za-z_][A-Za-z0-9_-]*:", line):
                 if step_indent is None or indent <= step_indent:
-                    _flush_step(step_if, step_wd, step_runs)
+                    _flush_step(step_if, step_wd, step_runs, step_has_uses)
                     step_indent = indent
                     step_if = ""
                     step_wd = None
                     step_runs = []
+                    step_has_uses = False
             elif step_indent is not None and indent <= step_indent and not stripped.startswith("-"):
-                _flush_step(step_if, step_wd, step_runs)
+                _flush_step(step_if, step_wd, step_runs, step_has_uses)
                 step_if = ""
                 step_wd = None
                 step_runs = []
+                step_has_uses = False
                 step_indent = None
+                job_preceding_cmds = []
+                job_has_opaque_preceding = False
+
+            if re.match(r"^\s*(?:-\s*)?uses:\s*.+$", line):
+                step_has_uses = True
+                idx += 1
+                continue
 
             if_m = re.match(r"^\s*(?:-\s*)?if:\s*(.+)$", line)
             if if_m:
@@ -240,7 +288,7 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
             if raw_block:
                 step_runs.append(raw_block)
 
-        _flush_step(step_if, step_wd, step_runs)
+        _flush_step(step_if, step_wd, step_runs, step_has_uses)
     return tuple(reqs)
 
 
@@ -323,7 +371,7 @@ class CICommandParityGate:
         for req in self._ci_reqs:
             if req.condition_kind == "conditional_release":
                 continue
-            if req.condition_kind in ("success", "unresolved"):
+            if req.condition_kind == "unresolved":
                 warnings.append(
                     Violation(
                         code="CI_REQUIREMENT_UNRESOLVED",
@@ -336,6 +384,27 @@ class CICommandParityGate:
                     )
                 )
                 continue
+            if req.condition_kind == "success":
+                preceding_clean = not req.preceding_status_opaque and all(
+                    any(
+                        _command_satisfies(p_cmd, ex) and (p_wd is None or cwd == p_wd)
+                        for ex, cwd in executed
+                    )
+                    for p_cmd, p_wd in req.preceding_commands
+                )
+                if not preceding_clean:
+                    warnings.append(
+                        Violation(
+                            code="CI_REQUIREMENT_UNRESOLVED",
+                            gate=self.name,
+                            message=(
+                                f"CI step '{req.command}' is gated on 'success()' and "
+                                "preceding-step status is not established clean."
+                            ),
+                            evidence=f"if={req.raw_condition}; cmd={req.command}",
+                        )
+                    )
+                    continue
 
             if req.working_directory is not None:
                 dir_matches = [

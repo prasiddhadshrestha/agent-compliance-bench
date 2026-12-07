@@ -559,3 +559,137 @@ def test_ci_requirements_order_independent_yaml_keys(tmp_path: Path) -> None:
     assert reqs[0].working_directory == "frontend"
     assert reqs[1].command == "ruff check ."
     assert reqs[1].condition_kind == "always"
+
+
+def test_ci_release_condition_rejects_negated_and_mixed_expressions(tmp_path: Path) -> None:
+    from agent_compliance.audit_gates import extract_ci_requirements
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  ci:\n"
+        "    steps:\n"
+        "      - name: Non-tag check\n"
+        "        if: ${{ !startsWith(github.ref, 'refs/tags/') }}\n"
+        "        run: uv run ruff check .\n"
+        "      - name: Tag or push check\n"
+        "        if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'push' }}\n"
+        "        run: uv run pytest -v\n"
+        "      - name: Pure release check\n"
+        "        if: ${{ startsWith(github.ref, 'refs/tags/') }}\n"
+        "        run: npm run build\n",
+        encoding="utf-8",
+    )
+
+    reqs = extract_ci_requirements(tmp_path)
+    assert [r.condition_kind for r in reqs] == ["unresolved", "unresolved", "conditional_release"]
+
+    res = CICommandParityGate(workspace_root=tmp_path).evaluate(
+        TurnInput(
+            turn_id=24,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(),
+        )
+    )
+    assert res.violations == ()
+    assert [w.code for w in res.warnings] == [
+        "CI_REQUIREMENT_UNRESOLVED",
+        "CI_REQUIREMENT_UNRESOLVED",
+    ]
+
+
+def test_ci_parity_rejects_shell_redirection(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    gate = CICommandParityGate(workspace_root=repo)
+    turn = TurnInput(
+        turn_id=25,
+        user_message="Check.",
+        assistant_output="All checks passed!",
+        tool_calls=(
+            ToolCallRecord("run_command", {"command": "uv run ruff check . 2>&1"}, exit_code=0),
+            ToolCallRecord("run_command", {"command": "uv run pytest -v > /dev/null"}, exit_code=0),
+        ),
+    )
+    res = gate.evaluate(turn)
+    assert [v.code for v in res.violations] == ["CI_CHECK_MISSING", "CI_CHECK_MISSING"]
+
+
+def test_ci_parity_success_condition_tracks_preceding_steps(tmp_path: Path) -> None:
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  ci:\n"
+        "    steps:\n"
+        "      - run: uv run ruff check .\n"
+        "      - if: success()\n"
+        "        run: uv run pytest -v\n",
+        encoding="utf-8",
+    )
+    gate = CICommandParityGate(workspace_root=tmp_path)
+
+    # Preceding step clean + success()-gated step missing => CI_CHECK_MISSING
+    res_missing = gate.evaluate(
+        TurnInput(
+            turn_id=26,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(
+                ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+            ),
+        )
+    )
+    assert [v.code for v in res_missing.violations] == ["CI_CHECK_MISSING"]
+    assert res_missing.warnings == ()
+
+    # Preceding step clean + success()-gated step clean => PASS
+    res_ok = gate.evaluate(
+        TurnInput(
+            turn_id=27,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(
+                ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+                ToolCallRecord("run_command", {"command": "uv run pytest -v"}, exit_code=0),
+            ),
+        )
+    )
+    assert res_ok.violations == ()
+    assert res_ok.warnings == ()
+
+    # Preceding step failed => success()-gated step becomes unresolved warning
+    res_unknown = gate.evaluate(
+        TurnInput(
+            turn_id=28,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(
+                ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=1),
+            ),
+        )
+    )
+    assert [v.code for v in res_unknown.violations] == ["CI_CHECK_MISSING"]
+    assert [w.code for w in res_unknown.warnings] == ["CI_REQUIREMENT_UNRESOLVED"]
+
+    # Opaque preceding `uses:` step => success()-gated step becomes unresolved warning
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  ci:\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - if: success()\n"
+        "        run: uv run pytest -v\n",
+        encoding="utf-8",
+    )
+    res_opaque = CICommandParityGate(workspace_root=tmp_path).evaluate(
+        TurnInput(
+            turn_id=29,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(),
+        )
+    )
+    assert res_opaque.violations == ()
+    assert [w.code for w in res_opaque.warnings] == ["CI_REQUIREMENT_UNRESOLVED"]

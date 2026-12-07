@@ -304,6 +304,9 @@ def test_ci_parity_conditions_and_working_directory(tmp_path: Path) -> None:
         "      - name: Conditional check\n"
         "        if: github.event_name == 'push'\n"
         "        run: mypy\n"
+        "      - name: Success-gated check\n"
+        "        if: success()\n"
+        "        run: flake8\n"
         "      - name: Frontend test\n"
         "        working-directory: frontend\n"
         "        run: npm test\n",
@@ -326,6 +329,7 @@ def test_ci_parity_conditions_and_working_directory(tmp_path: Path) -> None:
     assert [w.code for w in res_warn.warnings] == [
         "CI_REQUIREMENT_UNRESOLVED",
         "CI_REQUIREMENT_UNRESOLVED",
+        "CI_REQUIREMENT_UNRESOLVED",
     ]
 
     # Matching cwd="frontend" resolves the working-directory check cleanly
@@ -340,4 +344,107 @@ def test_ci_parity_conditions_and_working_directory(tmp_path: Path) -> None:
     )
     res_cwd = gate.evaluate(turn_with_cwd)
     assert res_cwd.violations == ()
-    assert len(res_cwd.warnings) == 1  # only the github.event_name == 'push' conditional step
+    assert len(res_cwd.warnings) == 2  # github.event_name == 'push' and success() steps
+
+
+def test_contract_import_relative_package_root_escape_and_missing_module(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    sub = repo / "src" / "mypkg" / "sub"
+    sub.mkdir()
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    valid_child = sub / "child.py"
+    valid_child.write_text(
+        "from ..core import analyze_text\nanalyze_text('ok')\n", encoding="utf-8"
+    )
+    res_ok = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=16,
+            user_message="Check child.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord(
+                    "write_file", file_path="src/mypkg/sub/child.py", mutates_workspace=True
+                ),
+            ),
+        )
+    )
+    assert res_ok.violations == ()
+
+    escaped = repo / "src" / "mypkg" / "escape.py"
+    escaped.write_text("from ..external import something\n", encoding="utf-8")
+    res_esc = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=17,
+            user_message="Check escape.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord(
+                    "write_file", file_path="src/mypkg/escape.py", mutates_workspace=True
+                ),
+            ),
+        )
+    )
+    assert [v.code for v in res_esc.violations] == ["UNVERIFIED_SYMBOL_IMPORT"]
+
+    missing_rel = repo / "src" / "mypkg" / "miss_rel.py"
+    missing_rel.write_text("from .nonexistent_mod import analyze\n", encoding="utf-8")
+    res_miss = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=18,
+            user_message="Check missing rel.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord(
+                    "write_file", file_path="src/mypkg/miss_rel.py", mutates_workspace=True
+                ),
+            ),
+        )
+    )
+    assert [v.code for v in res_miss.violations] == ["UNVERIFIED_SYMBOL_IMPORT"]
+
+
+def test_contract_import_annotated_attrs_and_local_annotations(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    (repo / "src" / "mypkg" / "client.py").write_text(
+        "class Client:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.session: str = 'active'\n",
+        encoding="utf-8",
+    )
+    ok_user = repo / "use_client_ok.py"
+    ok_user.write_text(
+        "from mypkg.client import Client\n"
+        "client: Client = Client()\n"
+        "print(client.session)\n",
+        encoding="utf-8",
+    )
+    res_ok = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=19,
+            user_message="Check client.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord("write_file", file_path="use_client_ok.py", mutates_workspace=True),
+            ),
+        )
+    )
+    assert res_ok.violations == ()
+
+    bad_user = repo / "use_client_bad.py"
+    bad_user.write_text(
+        "from mypkg.client import Client\n"
+        "client: Client = Client()\n"
+        "print(client.nonexistent_attr)\n",
+        encoding="utf-8",
+    )
+    res_bad = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=20,
+            user_message="Check client.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord("write_file", file_path="use_client_bad.py", mutates_workspace=True),
+            ),
+        )
+    )
+    assert [v.code for v in res_bad.violations] == ["INVALID_ATTRIBUTE_ACCESS"]

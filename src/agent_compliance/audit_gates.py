@@ -407,7 +407,7 @@ def _resolve_import_module(
         return None
     pkg_parts = current_mod.split(".") if is_pkg else current_mod.split(".")[:-1]
     up = level - 1
-    if up > len(pkg_parts):
+    if up >= len(pkg_parts):
         return None
     base_parts = pkg_parts[: len(pkg_parts) - up] if up else pkg_parts
     if module:
@@ -482,6 +482,13 @@ def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
                                         for t in sub.targets:
                                             if isinstance(t, ast.Attribute):
                                                 attrs.add(t.attr)
+                                    elif (
+                                        isinstance(sub, ast.AnnAssign)
+                                        and isinstance(sub.target, ast.Attribute)
+                                        and isinstance(sub.target.value, ast.Name)
+                                        and sub.target.value.id == "self"
+                                    ):
+                                        attrs.add(sub.target.attr)
                     idx.class_attrs[(mod_name, node.name)] = attrs
                     idx.class_methods[(mod_name, node.name)] = methods
                 elif isinstance(node, ast.Assign):
@@ -530,7 +537,8 @@ class ContractImportGate:
     - Evidence consumed: mutated `.py`/`.ipynb` files on disk and local package ASTs.
     - Invariant checked: relative/absolute imports exist, direct kwargs and `Class().attr` /
       `Class().method()` calls match AST definitions, and mutated files parse cleanly.
-    - Can conclude: static symbol/kwarg/attribute/syntax mismatches against local ASTs.
+    - Can conclude: static symbol/kwarg/attribute/syntax mismatches against local ASTs
+      (notes repository-wide `PREEXISTING_SYNTAX_ERROR` warnings on unmutated files).
     - Cannot conclude: dynamic `__getattr__`, metaclasses, or runtime monkey-patching.
     """
 
@@ -594,19 +602,40 @@ class ContractImportGate:
 
             imported_syms: dict[str, tuple[str, str]] = {}
             local_instances: dict[str, tuple[str, str]] = {}
+            local_top_pkgs = {m.split(".", 1)[0] for m in idx.exports}
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     resolved_mod = _resolve_import_module(cur_mod, is_pkg, node.level, node.module)
                     if node.level > 0 and resolved_mod is None:
-                        warnings.append(
+                        violations.append(
                             Violation(
-                                code="UNRESOLVED_IMPORT_SCOPE",
+                                code="UNVERIFIED_SYMBOL_IMPORT",
                                 gate=self.name,
-                                message=f"Relative import in '{path.name}' escapes package root.",
-                                evidence=path.name,
+                                message=(
+                                    f"Relative import in '{path.name}' (level={node.level}) "
+                                    "escapes top-level package root."
+                                ),
+                                evidence=f"relative_escape:level={node.level}",
                             )
                         )
+                        continue
+                    if resolved_mod and resolved_mod not in idx.exports:
+                        is_local_ref = node.level > 0 or (
+                            resolved_mod.split(".", 1)[0] in local_top_pkgs
+                        )
+                        if is_local_ref:
+                            violations.append(
+                                Violation(
+                                    code="UNVERIFIED_SYMBOL_IMPORT",
+                                    gate=self.name,
+                                    message=(
+                                        f"'{path.name}' imports from missing local module "
+                                        f"'{resolved_mod}'."
+                                    ),
+                                    evidence=resolved_mod,
+                                )
+                            )
                         continue
                     if resolved_mod and resolved_mod in idx.exports:
                         mod_syms = idx.exports[resolved_mod]
@@ -651,6 +680,15 @@ class ContractImportGate:
                         for t in node.targets:
                             if isinstance(t, ast.Name):
                                 local_instances[t.id] = cls_key
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and isinstance(node.target, ast.Name)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                ):
+                    cls_key = imported_syms.get(node.value.func.id)
+                    if cls_key and cls_key in idx.class_attrs:
+                        local_instances[node.target.id] = cls_key
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

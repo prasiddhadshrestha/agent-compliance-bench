@@ -819,3 +819,61 @@ def test_contract_import_rejects_positional_only_passed_as_kwarg(tmp_path: Path)
         "INVALID_CALL_CONTRACT",
         "INVALID_CALL_CONTRACT",
     ]
+
+
+def test_ci_extract_preserves_unsupported_compound_commands_as_unresolved(tmp_path: Path) -> None:
+    from agent_compliance.audit_gates import extract_ci_requirements
+
+    # Single-step `pytest || true` must never disappear into empty requirements
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: Test\n"
+        "        run: pytest || true\n",
+        encoding="utf-8",
+    )
+    reqs_or = extract_ci_requirements(tmp_path)
+    assert len(reqs_or) == 1
+    assert reqs_or[0].condition_kind == "unresolved"
+
+    res_or = CICommandParityGate(workspace_root=tmp_path).evaluate(
+        TurnInput(
+            turn_id=34,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(),
+        )
+    )
+    assert [w.code for w in res_or.warnings] == ["CI_REQUIREMENT_UNRESOLVED"]
+
+    # Piped `pytest | tee test.log` must also be preserved as unresolved
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: Test pipe\n"
+        "        run: pytest | tee test.log\n",
+        encoding="utf-8",
+    )
+    reqs_pipe = extract_ci_requirements(tmp_path)
+    assert len(reqs_pipe) == 1
+    assert reqs_pipe[0].condition_kind == "unresolved"
+
+    # Quoted operators remain harmless
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: Quoted filter\n"
+        "        run: pytest -k \"a | b\"\n"
+        "      - name: Quoted python\n"
+        "        run: python -c \"print('hello; pytest | ruff')\"\n",
+        encoding="utf-8",
+    )
+    reqs_quoted = extract_ci_requirements(tmp_path)
+    assert len(reqs_quoted) == 1
+    assert reqs_quoted[0].command == 'pytest -k "a | b"'
+    assert reqs_quoted[0].condition_kind == "required"

@@ -137,6 +137,41 @@ def _split_shell_chain(block: str) -> list[str]:
     return parts
 
 
+def _contains_verify_command_outside_quotes(raw_sub: str) -> bool:
+    """Return True if raw_sub contains a recognizable verify command outside quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in raw_sub:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif not in_single and not in_double and ch in ("|", "&", "<", ">"):
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    seg = "".join(buf).strip()
+    if seg:
+        parts.append(seg)
+    return any(_is_verify_command(_normalize_cmd(p)) for p in parts)
+
+
 def _is_compound_shell_command(raw_cmd: str) -> bool:
     """Return True if raw_cmd contains unquoted compound operators, redirection, or subshells."""
     cmd = raw_cmd.strip()
@@ -224,7 +259,23 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
         for raw_block in step_runs:
             for sub in _split_shell_chain(raw_block):
                 norm = _normalize_cmd(sub)
-                if _is_verify_command(norm):
+                if _is_compound_shell_command(sub):
+                    step_opaque = True
+                    if _contains_verify_command_outside_quotes(sub):
+                        key = (norm, step_wd, "unresolved")
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            reqs.append(
+                                CIRequirement(
+                                    command=norm,
+                                    working_directory=step_wd,
+                                    condition_kind="unresolved",
+                                    raw_condition=f"unsupported_shell:{sub}",
+                                    preceding_commands=tuple(job_preceding_cmds),
+                                    preceding_status_opaque=job_has_opaque_preceding,
+                                )
+                            )
+                elif _is_verify_command(norm):
                     step_verified_cmds.append((norm, step_wd))
                     key = (norm, step_wd, cond_kind)
                     if key not in seen_keys:
@@ -326,7 +377,10 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
                     idx += 1
                 raw_block = "\n".join(block_lines)
             else:
-                raw_block = rest.strip("\"'")
+                if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in ("'", '"'):
+                    raw_block = rest[1:-1]
+                else:
+                    raw_block = rest
                 idx += 1
 
             if raw_block:

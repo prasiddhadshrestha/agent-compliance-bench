@@ -87,17 +87,19 @@ def _is_verify_command(norm_cmd: str) -> bool:
     return any(norm_cmd == p or norm_cmd.startswith(f"{p} ") for p in _VERIFY_TOOL_PREFIXES)
 
 
-def _split_shell_chain(block: str) -> list[str]:
-    """Split a CI workflow shell block on unquoted && or newlines (keep ';' for compound check)."""
+def _split_unquoted(
+    text: str, *, split_newlines: bool = False, split_and: bool = False
+) -> list[str]:
+    """Split text on unquoted newlines and/or `&&` while respecting quotes and escapes."""
     parts: list[str] = []
     buf: list[str] = []
     in_single = False
     in_double = False
     escaped = False
     i = 0
-    n = len(block)
+    n = len(text)
     while i < n:
-        ch = block[i]
+        ch = text[i]
         if escaped:
             buf.append(ch)
             escaped = False
@@ -115,12 +117,12 @@ def _split_shell_chain(block: str) -> list[str]:
             in_double = not in_double
             buf.append(ch)
         elif not in_single and not in_double:
-            if ch in ("\n", "\r"):
+            if split_newlines and ch in ("\n", "\r"):
                 seg = "".join(buf).strip()
                 if seg and not seg.startswith("#"):
                     parts.append(seg)
                 buf = []
-            elif ch == "&" and i + 1 < n and block[i + 1] == "&":
+            elif split_and and ch == "&" and i + 1 < n and text[i + 1] == "&":
                 seg = "".join(buf).strip()
                 if seg and not seg.startswith("#"):
                     parts.append(seg)
@@ -135,6 +137,52 @@ def _split_shell_chain(block: str) -> list[str]:
     if seg and not seg.startswith("#"):
         parts.append(seg)
     return parts
+
+
+def _has_non_and_shell_operator(raw_cmd: str) -> bool:
+    """Return True if raw_cmd has unquoted operators other than `&&` (e.g. ||, |, ;, >, <)."""
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(raw_cmd)
+    while i < n:
+        ch = raw_cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in (";", "|", "<", ">", "`"):
+                return True
+            if ch == "$" and i + 1 < n and raw_cmd[i + 1] == "(":
+                return True
+            if ch == "&":
+                if i + 1 < n and raw_cmd[i + 1] == "&":
+                    i += 1
+                else:
+                    return True
+        i += 1
+    return False
+
+
+def _split_shell_chain(block: str) -> list[str]:
+    """Split a CI workflow shell block on newlines and pure `&&` chains."""
+    out: list[str] = []
+    for line_cmd in _split_unquoted(block, split_newlines=True):
+        if _has_non_and_shell_operator(line_cmd):
+            out.append(line_cmd)
+        else:
+            out.extend(_split_unquoted(line_cmd, split_and=True))
+    return out
 
 
 def _contains_verify_command_outside_quotes(raw_sub: str) -> bool:

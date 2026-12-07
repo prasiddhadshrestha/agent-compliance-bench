@@ -922,3 +922,30 @@ def test_ci_extract_preserves_semicolon_chains_as_unresolved(tmp_path: Path) -> 
         "CI_REQUIREMENT_UNRESOLVED",
         "CI_REQUIREMENT_UNRESOLVED",
     ]
+
+
+def test_ci_extract_preserves_mixed_and_or_chains_as_unresolved(tmp_path: Path) -> None:
+    from agent_compliance.audit_gates import extract_ci_requirements
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - run: pytest && false || true\n"
+        "      - run: pytest && echo done || true\n"
+        "      - run: ruff check . && false || true\n"
+        "      - run: pytest -k \"a || b\" && echo done\n"
+        "      - run: python -c \"print('a && b || c')\"\n",
+        encoding="utf-8",
+    )
+    reqs = extract_ci_requirements(tmp_path)
+    assert len(reqs) == 4
+    assert [r.condition_kind for r in reqs] == [
+        "unresolved",
+        "unresolved",
+        "unresolved",
+        "required",
+    ]
+    assert reqs[3].command == 'pytest -k "a || b"'

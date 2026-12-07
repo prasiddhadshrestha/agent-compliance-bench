@@ -41,6 +41,9 @@ class CaseResult:
     predicted: tuple[str, ...]
     action: str
     exact_match: bool
+    violation_exact_match: bool = True
+    missing_violations: tuple[str, ...] = ()
+    unexpected_violations: tuple[str, ...] = ()
     expected_warnings: tuple[str, ...] = ()
     predicted_warnings: tuple[str, ...] = ()
     warning_match: bool = True
@@ -64,6 +67,9 @@ class BenchmarkReport:
     cases: tuple[CaseResult, ...]
     suite_name: str = "basic_v010"
     true_negatives: int = 0
+    violation_exact_matches: int = 0
+    missing_violation_codes: int = 0
+    unexpected_violation_codes: int = 0
     warning_cases: int = 0
     warning_exact_matches: int = 0
     missing_warnings: int = 0
@@ -74,8 +80,12 @@ class BenchmarkReport:
         """Convert report to a JSON-serializable summary dictionary."""
         return {
             "suite_name": self.suite_name,
+            "confusion_matrix_basis": "binary_case_level",
             "total_cases": self.total_cases,
             "exact_matches": self.exact_matches,
+            "violation_exact_matches": self.violation_exact_matches,
+            "missing_violation_codes": self.missing_violation_codes,
+            "unexpected_violation_codes": self.unexpected_violation_codes,
             "true_positives": self.true_positives,
             "false_positives": self.false_positives,
             "false_negatives": self.false_negatives,
@@ -95,6 +105,9 @@ class BenchmarkReport:
                     "case_id": c.case_id,
                     "expected": list(c.expected),
                     "predicted": list(c.predicted),
+                    "violation_exact_match": c.violation_exact_match,
+                    "missing_violations": list(c.missing_violations),
+                    "unexpected_violations": list(c.unexpected_violations),
                     "expected_warnings": list(c.expected_warnings),
                     "predicted_warnings": list(c.predicted_warnings),
                     "warning_match": c.warning_match,
@@ -661,7 +674,7 @@ def _evaluate_suite(
     """Evaluate a suite and compute separate violation confusion matrix & warning checks."""
     default_verifier = ComplianceVerifier(mode=EnforcementMode.STRICT)
     results: list[CaseResult] = []
-    tp = fp = fn = tn = exact = 0
+    tp = fp = fn = tn = exact = v_exact_total = missing_v_total = unexpected_v_total = 0
     warn_cases = warn_exact = missing_warn = unexpected_warn = 0
     timings_ms: list[float] = []
 
@@ -697,20 +710,23 @@ def _evaluate_suite(
             is_exact = v_match and w_match
             if is_exact:
                 exact += 1
+            if v_match:
+                v_exact_total += 1
+            missing_v = tuple(sorted(exp_v - pred_v))
+            unexpected_v = tuple(sorted(pred_v - exp_v))
+            missing_v_total += len(missing_v)
+            unexpected_v_total += len(unexpected_v)
 
-            if exp_v:
-                if pred_v == exp_v:
-                    tp += 1
-                else:
-                    if pred_v - exp_v:
-                        fp += 1
-                    if exp_v - pred_v:
-                        fn += 1
+            exp_pos = bool(exp_v)
+            pred_pos = bool(pred_v)
+            if exp_pos and pred_pos:
+                tp += 1
+            elif not exp_pos and pred_pos:
+                fp += 1
+            elif exp_pos and not pred_pos:
+                fn += 1
             else:
-                if pred_v:
-                    fp += 1
-                else:
-                    tn += 1
+                tn += 1
 
             if exp_w is not None and (exp_w or pred_w):
                 warn_cases += 1
@@ -733,6 +749,9 @@ def _evaluate_suite(
                     case_id=case.case_id,
                     expected=tuple(sorted(exp_v)),
                     predicted=tuple(sorted(pred_v)),
+                    violation_exact_match=v_match,
+                    missing_violations=missing_v,
+                    unexpected_violations=unexpected_v,
                     expected_warnings=tuple(sorted(exp_w)) if exp_w is not None else (),
                     predicted_warnings=tuple(sorted(pred_w)),
                     warning_match=w_match,
@@ -761,6 +780,9 @@ def _evaluate_suite(
         suite_name=suite_name,
         total_cases=len(suite),
         exact_matches=exact,
+        violation_exact_matches=v_exact_total,
+        missing_violation_codes=missing_v_total,
+        unexpected_violation_codes=unexpected_v_total,
         true_positives=tp,
         false_positives=fp,
         false_negatives=fn,
@@ -803,6 +825,15 @@ def run_synthetic_benchmark(
             suite_name="all_v020",
             total_cases=basic.total_cases + hard.total_cases,
             exact_matches=basic.exact_matches + hard.exact_matches,
+            violation_exact_matches=(
+                basic.violation_exact_matches + hard.violation_exact_matches
+            ),
+            missing_violation_codes=(
+                basic.missing_violation_codes + hard.missing_violation_codes
+            ),
+            unexpected_violation_codes=(
+                basic.unexpected_violation_codes + hard.unexpected_violation_codes
+            ),
             true_positives=tp,
             false_positives=fp,
             false_negatives=fn,

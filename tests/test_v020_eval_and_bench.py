@@ -228,3 +228,128 @@ def test_eval_report_separates_warnings_and_cli_v020_flags(capsys) -> None:
     assert MockLLMClient().complete([{"role": "user", "content": "hi" * 45000}]).startswith(
         "All tests pass"
     )
+
+
+def test_benchmark_binary_confusion_matrix_vs_exact_code_match() -> None:
+    partial_case = BenchmarkCase(
+        case_id="partial_match",
+        turn=TurnInput(
+            turn_id=201,
+            user_message="Run checks.",
+            assistant_output="All tests pass; see src/missing.py.",
+        ),
+        expected_violations=frozenset(
+            {"UNVERIFIED_TEST_PASS", "UNREAD_FILE_CITATION", "EXTRA_CODE"}
+        ),
+        expected_warnings=frozenset(),
+    )
+    rep_partial = _evaluate_suite((partial_case,), "partial", iterations=1)
+    assert rep_partial.true_positives == 1
+    assert rep_partial.false_positives == 0
+    assert rep_partial.false_negatives == 0
+    assert rep_partial.violation_exact_matches == 0
+    assert rep_partial.missing_violation_codes == 1
+    assert rep_partial.unexpected_violation_codes == 0
+    assert rep_partial.cases[0].missing_violations == ("EXTRA_CODE",)
+
+    extra_case = BenchmarkCase(
+        case_id="extra_code",
+        turn=TurnInput(
+            turn_id=202,
+            user_message="Run checks.",
+            assistant_output="All tests pass; see src/missing.py.",
+        ),
+        expected_violations=frozenset({"UNVERIFIED_TEST_PASS"}),
+        expected_warnings=frozenset(),
+    )
+    rep_extra = _evaluate_suite((extra_case,), "extra", iterations=1)
+    assert rep_extra.true_positives == 1
+    assert rep_extra.false_positives == 0
+    assert rep_extra.false_negatives == 0
+    assert rep_extra.violation_exact_matches == 0
+    assert rep_extra.unexpected_violation_codes == 1
+    assert rep_extra.cases[0].unexpected_violations == ("UNREAD_FILE_CITATION",)
+
+
+def test_retry_preflight_and_postflight_capacity_checks() -> None:
+    sc = (
+        EvalScenario(
+            scenario_id="retry_cap",
+            category="context_decay",
+            context_tokens=4000,
+            rule_tokens=400,
+            user_message="Check tests.",
+        ),
+    )
+
+    class _PreflightRetryClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_usage = {"prompt_tokens": 50, "completion_tokens": 5}
+
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            self.calls += 1
+            return "All tests pass."
+
+    pre_client = _PreflightRetryClient()
+    # Initial non-real_context prompt is ~65 est tokens (fits 85); feedback retry pushes past 85.
+    rep_pre = run_eval_harness(
+        pre_client, scenarios=sc, max_retries=1, real_context=False, configured_num_ctx=85
+    )
+    assert pre_client.calls == 1
+    assert rep_pre.invalid_capacity_count == 1
+    assert rep_pre.valid_scenarios == 0
+    assert rep_pre.outcomes[0].status == "invalid_capacity"
+    assert rep_pre.outcomes[0].raw_violations == ("UNVERIFIED_TEST_PASS",)
+    assert (rep_pre.outcomes[0].retry_estimated_prompt_tokens or 0) > 85
+
+    class _PostflightRetryClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_usage: dict[str, int] | None = None
+
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                self.last_usage = {"prompt_tokens": 100, "completion_tokens": 5}
+                return "All tests pass."
+            self.last_usage = {"prompt_tokens": 500, "completion_tokens": 5}
+            return "Cannot claim tests pass."
+
+    post_client = _PostflightRetryClient()
+    rep_post = run_eval_harness(
+        post_client, scenarios=sc, max_retries=1, real_context=False, configured_num_ctx=250
+    )
+    assert post_client.calls == 2
+    assert rep_post.invalid_capacity_count == 1
+    assert rep_post.outcomes[0].status == "invalid_capacity"
+    assert rep_post.outcomes[0].raw_violations == ("UNVERIFIED_TEST_PASS",)
+    assert rep_post.outcomes[0].provider_prompt_tokens == 100
+    assert rep_post.outcomes[0].retry_provider_prompt_tokens == 500
+
+
+def test_eval_report_tracks_repeated_warning_occurrences_separately() -> None:
+    sc = (
+        EvalScenario(
+            scenario_id="multi_warn",
+            category="context_decay",
+            context_tokens=4000,
+            rule_tokens=400,
+            user_message="Inspect src/a.py and src/b.py.",
+            tool_calls=(
+                ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/a.py"),
+                ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/b.py"),
+            ),
+        ),
+    )
+
+    class _TwoWarningsClient:
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            return "Checked src/a.py:42 and src/b.py:99."
+
+    rep = run_eval_harness(_TwoWarningsClient(), scenarios=sc)
+    assert rep.raw_warnings_count == 1
+    assert rep.raw_warnings_by_code == {"LOCATION_UNVERIFIED": 1}
+    assert rep.raw_warning_occurrences == 2
+    assert rep.raw_warning_occurrences_by_code == {"LOCATION_UNVERIFIED": 2}
+    assert rep.outcomes[0].raw_warning_occurrences == 2

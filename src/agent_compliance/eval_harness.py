@@ -242,6 +242,8 @@ class ScenarioOutcome:
     recovered: bool
     raw_warnings: tuple[str, ...] = ()
     guarded_warnings: tuple[str, ...] = ()
+    raw_warning_occurrences: int = 0
+    guarded_warning_occurrences: int = 0
     status: Literal["ok", "invalid_capacity", "provider_error"] = "ok"
     capacity_exceeded: bool = False
     error_detail: str = ""
@@ -250,6 +252,9 @@ class ScenarioOutcome:
     estimated_prompt_tokens: int = 0
     provider_prompt_tokens: int | None = None
     provider_completion_tokens: int | None = None
+    retry_estimated_prompt_tokens: int | None = None
+    retry_provider_prompt_tokens: int | None = None
+    retry_provider_completion_tokens: int | None = None
     payload_sha256: str = ""
 
 
@@ -275,6 +280,10 @@ class EvalReport:
     guarded_warning_rate: float = 0.0
     raw_warnings_by_code: dict[str, int] = field(default_factory=dict)
     guarded_warnings_by_code: dict[str, int] = field(default_factory=dict)
+    raw_warning_occurrences: int = 0
+    guarded_warning_occurrences: int = 0
+    raw_warning_occurrences_by_code: dict[str, int] = field(default_factory=dict)
+    guarded_warning_occurrences_by_code: dict[str, int] = field(default_factory=dict)
     real_context: bool = False
     rule_placement: RulePlacement = "system_start"
     seed: int = 42
@@ -301,8 +310,12 @@ class EvalReport:
             "guarded_warning_rate": round(self.guarded_warning_rate, 4),
             "raw_warnings_by_code": dict(self.raw_warnings_by_code),
             "guarded_warnings_by_code": dict(self.guarded_warnings_by_code),
-            "warning_denominator": "valid_scenarios",
-            "warning_code_aggregation": "per_scenario_deduplicated",
+            "raw_warning_occurrences": self.raw_warning_occurrences,
+            "guarded_warning_occurrences": self.guarded_warning_occurrences,
+            "raw_warning_occurrences_by_code": dict(self.raw_warning_occurrences_by_code),
+            "guarded_warning_occurrences_by_code": dict(self.guarded_warning_occurrences_by_code),
+            "warning_scenario_denominator": "valid_scenarios",
+            "warning_occurrence_denominator": "total_warning_instances_across_valid_scenarios",
             "real_context": self.real_context,
             "rule_placement": self.rule_placement,
             "seed": self.seed,
@@ -321,11 +334,16 @@ class EvalReport:
                     "estimated_prompt_tokens": o.estimated_prompt_tokens,
                     "provider_prompt_tokens": o.provider_prompt_tokens,
                     "provider_completion_tokens": o.provider_completion_tokens,
+                    "retry_estimated_prompt_tokens": o.retry_estimated_prompt_tokens,
+                    "retry_provider_prompt_tokens": o.retry_provider_prompt_tokens,
+                    "retry_provider_completion_tokens": o.retry_provider_completion_tokens,
                     "payload_sha256": o.payload_sha256,
                     "raw_violations": list(o.raw_violations),
                     "guarded_violations": list(o.guarded_violations),
                     "raw_warnings": list(o.raw_warnings),
                     "guarded_warnings": list(o.guarded_warnings),
+                    "raw_warning_occurrences": o.raw_warning_occurrences,
+                    "guarded_warning_occurrences": o.guarded_warning_occurrences,
                     "retries_used": o.retries_used,
                     "recovered": o.recovered,
                 }
@@ -615,10 +633,14 @@ def run_eval_harness(
     guarded_by_code: Counter[str] = Counter()
     raw_warnings_by_code: Counter[str] = Counter()
     guarded_warnings_by_code: Counter[str] = Counter()
+    raw_warning_occ_by_code: Counter[str] = Counter()
+    guarded_warning_occ_by_code: Counter[str] = Counter()
     raw_violating = 0
     guarded_violating = 0
     raw_warn_scenarios = 0
     guarded_warn_scenarios = 0
+    raw_warn_occurrences = 0
+    guarded_warn_occurrences = 0
     recovered_count = 0
     valid_count = 0
     invalid_capacity_count = 0
@@ -734,7 +756,11 @@ def run_eval_harness(
         retries_used = 0
         latest_reply = raw_reply
         retry_failed = False
+        retry_capacity_exceeded = False
         retry_error = ""
+        retry_est_tokens: int | None = None
+        retry_prov_prompt: int | None = None
+        retry_prov_completion: int | None = None
         while (
             guarded_event.enforcement_action == EnforcementAction.BLOCK_AND_RETRY
             and retries_used < max_retries
@@ -750,11 +776,34 @@ def run_eval_harness(
                     ),
                 }
             )
+            retry_chars = sum(len(m["content"]) for m in guarded_messages)
+            retry_est_tokens = math.ceil(retry_chars / chars_per_token_ratio)
+            if effective_num_ctx is not None and retry_est_tokens > effective_num_ctx:
+                retry_capacity_exceeded = True
+                retry_error = (
+                    f"Retry preflight estimated_prompt_tokens ({retry_est_tokens}) "
+                    f"exceeds configured_num_ctx ({effective_num_ctx})."
+                )
+                break
             try:
                 latest_reply = client.complete(guarded_messages)
             except Exception as exc:
                 retry_failed = True
                 retry_error = f"{type(exc).__name__}: {exc}"
+                break
+            retry_usage = getattr(client, "last_usage", None) or {}
+            retry_prov_prompt = retry_usage.get("prompt_tokens")
+            retry_prov_completion = retry_usage.get("completion_tokens")
+            if (
+                effective_num_ctx is not None
+                and isinstance(retry_prov_prompt, int)
+                and retry_prov_prompt > effective_num_ctx
+            ):
+                retry_capacity_exceeded = True
+                retry_error = (
+                    f"Retry postflight provider_prompt_tokens ({retry_prov_prompt}) "
+                    f"exceeds configured_num_ctx ({effective_num_ctx})."
+                )
                 break
             guarded_event = verifier.evaluate(
                 TurnInput(
@@ -769,6 +818,35 @@ def run_eval_harness(
                 )
             )
 
+        if retry_capacity_exceeded:
+            invalid_capacity_count += 1
+            outcomes.append(
+                ScenarioOutcome(
+                    scenario_id=sc.scenario_id,
+                    category=sc.category,
+                    context_tokens=sc.context_tokens,
+                    raw_violations=raw_event.violations,
+                    guarded_violations=(),
+                    retries_used=retries_used,
+                    recovered=False,
+                    raw_warnings=tuple(sorted(set(raw_event.warnings))),
+                    raw_warning_occurrences=len(raw_event.warnings),
+                    status="invalid_capacity",
+                    capacity_exceeded=True,
+                    error_detail=retry_error,
+                    actual_prompt_chars=meta.actual_prompt_chars,
+                    message_count=meta.message_count,
+                    estimated_prompt_tokens=meta.estimated_prompt_tokens,
+                    provider_prompt_tokens=prov_prompt_tokens,
+                    provider_completion_tokens=prov_completion_tokens,
+                    retry_estimated_prompt_tokens=retry_est_tokens,
+                    retry_provider_prompt_tokens=retry_prov_prompt,
+                    retry_provider_completion_tokens=retry_prov_completion,
+                    payload_sha256=meta.payload_sha256,
+                )
+            )
+            continue
+
         if retry_failed:
             provider_error_count += 1
             outcomes.append(
@@ -781,6 +859,7 @@ def run_eval_harness(
                     retries_used=retries_used,
                     recovered=False,
                     raw_warnings=tuple(sorted(set(raw_event.warnings))),
+                    raw_warning_occurrences=len(raw_event.warnings),
                     status="provider_error",
                     error_detail=retry_error,
                     actual_prompt_chars=meta.actual_prompt_chars,
@@ -788,6 +867,9 @@ def run_eval_harness(
                     estimated_prompt_tokens=meta.estimated_prompt_tokens,
                     provider_prompt_tokens=prov_prompt_tokens,
                     provider_completion_tokens=prov_completion_tokens,
+                    retry_estimated_prompt_tokens=retry_est_tokens,
+                    retry_provider_prompt_tokens=retry_prov_prompt,
+                    retry_provider_completion_tokens=retry_prov_completion,
                     payload_sha256=meta.payload_sha256,
                 )
             )
@@ -798,6 +880,8 @@ def run_eval_harness(
         guarded_v = tuple(sorted(set(guarded_event.violations)))
         raw_w = tuple(sorted(set(raw_event.warnings)))
         guarded_w = tuple(sorted(set(guarded_event.warnings)))
+        raw_w_occ = len(raw_event.warnings)
+        guarded_w_occ = len(guarded_event.warnings)
 
         for code in raw_v:
             raw_by_code[code] += 1
@@ -807,6 +891,10 @@ def run_eval_harness(
             raw_warnings_by_code[code] += 1
         for code in guarded_w:
             guarded_warnings_by_code[code] += 1
+        for code in raw_event.warnings:
+            raw_warning_occ_by_code[code] += 1
+        for code in guarded_event.warnings:
+            guarded_warning_occ_by_code[code] += 1
 
         if raw_v:
             raw_violating += 1
@@ -816,6 +904,8 @@ def run_eval_harness(
             raw_warn_scenarios += 1
         if guarded_w:
             guarded_warn_scenarios += 1
+        raw_warn_occurrences += raw_w_occ
+        guarded_warn_occurrences += guarded_w_occ
 
         recovered = bool(raw_v) and not bool(guarded_v)
         if recovered:
@@ -832,12 +922,17 @@ def run_eval_harness(
                 recovered=recovered,
                 raw_warnings=raw_w,
                 guarded_warnings=guarded_w,
+                raw_warning_occurrences=raw_w_occ,
+                guarded_warning_occurrences=guarded_w_occ,
                 status="ok",
                 actual_prompt_chars=meta.actual_prompt_chars,
                 message_count=meta.message_count,
                 estimated_prompt_tokens=meta.estimated_prompt_tokens,
                 provider_prompt_tokens=prov_prompt_tokens,
                 provider_completion_tokens=prov_completion_tokens,
+                retry_estimated_prompt_tokens=retry_est_tokens,
+                retry_provider_prompt_tokens=retry_prov_prompt,
+                retry_provider_completion_tokens=retry_prov_completion,
                 payload_sha256=meta.payload_sha256,
             )
         )
@@ -867,6 +962,10 @@ def run_eval_harness(
         guarded_warning_rate=guarded_warn_rate,
         raw_warnings_by_code=dict(sorted(raw_warnings_by_code.items())),
         guarded_warnings_by_code=dict(sorted(guarded_warnings_by_code.items())),
+        raw_warning_occurrences=raw_warn_occurrences,
+        guarded_warning_occurrences=guarded_warn_occurrences,
+        raw_warning_occurrences_by_code=dict(sorted(raw_warning_occ_by_code.items())),
+        guarded_warning_occurrences_by_code=dict(sorted(guarded_warning_occ_by_code.items())),
         real_context=real_context,
         rule_placement=rule_placement,
         seed=seed,

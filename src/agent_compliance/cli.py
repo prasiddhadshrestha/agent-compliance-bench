@@ -125,7 +125,8 @@ def _format_bench_table(report_dict: dict[str, object]) -> str:
     lines = [
         f"agent-compliance-bench // Synthetic Verification Benchmark ({report_dict['suite_name']})",
         f"Cases: {report_dict['exact_matches']}/{report_dict['total_cases']} exact match | "
-        f"TP={report_dict['true_positives']} FP={report_dict['false_positives']} "
+        f"Violation Exact: {report_dict['violation_exact_matches']}/{report_dict['total_cases']} | "
+        f"Binary Case CM: TP={report_dict['true_positives']} FP={report_dict['false_positives']} "
         f"TN={report_dict['true_negatives']} FN={report_dict['false_negatives']}",
         f"Violations: Precision={report_dict['precision']:.3f} | "
         f"Recall={report_dict['recall']:.3f} | F1={report_dict['f1']:.3f} | "
@@ -178,7 +179,8 @@ def _format_eval_table(report_dict: dict[str, object]) -> str:
         f"({report_dict['raw_violations_count']}/{report_dict['valid_scenarios']}) | "
         f"Guarded Violation Rate: {guarded_rate:.1%} "
         f"({report_dict['guarded_violations_count']}/{report_dict['valid_scenarios']}) | "
-        f"Recovery: {rec_rate:.1%} | Raw Warning Rate: {raw_w_rate:.1%}",
+        f"Recovery: {rec_rate:.1%} | Raw Warning Rate: {raw_w_rate:.1%} "
+        f"(occurrences={report_dict['raw_warning_occurrences']})",
         "",
         "| Scenario | Status | Est/Prov Tokens | Raw Violations | Guarded | Warnings |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",

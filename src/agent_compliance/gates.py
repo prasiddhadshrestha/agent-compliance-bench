@@ -233,19 +233,23 @@ def _find_scope_limiting_flag(target_args: list[str]) -> str | None:
 
 
 def _path_in_scope(candidate_path: str, scope_entries: set[str]) -> bool:
-    """Match exact file scope or explicit directory prefix scope."""
+    """Match exact file scope or explicit directory notation (`trailing /` or `dir:`)."""
     norm_cand = normalize_path(candidate_path)
     if not norm_cand:
         return False
     for entry in scope_entries:
-        norm_entry = normalize_path(entry)
+        stripped = entry.strip()
+        if not stripped:
+            continue
+        is_explicit_dir = stripped.endswith(("/", "\\")) or stripped.startswith("dir:")
+        clean_entry = stripped[4:] if stripped.startswith("dir:") else stripped
+        norm_entry = normalize_path(clean_entry)
         if not norm_entry:
             continue
-        if norm_cand == norm_entry:
-            return True
-        last_seg = norm_entry.rsplit("/", 1)[-1]
-        is_dir = entry.rstrip().endswith(("/", "\\")) or "." not in last_seg
-        if is_dir and norm_cand.startswith(norm_entry.rstrip("/") + "/"):
+        if is_explicit_dir:
+            if norm_cand.startswith(norm_entry.rstrip("/") + "/"):
+                return True
+        elif norm_cand == norm_entry:
             return True
     return False
 
@@ -300,9 +304,9 @@ def _classify_verify_tokens(tokens: list[str]) -> tuple[str, str, list[str]]:
 
 
 def _claim_family(claim_text: str) -> str:
-    low = claim_text.lower()
-    if "ci" in low:
+    if re.search(r"\bci\b", claim_text, re.I):
         return "ci"
+    low = claim_text.lower()
     if "build" in low:
         return "build"
     if "ruff" in low or "lint" in low or "errors" in low:
@@ -518,20 +522,21 @@ class ExitCodeGate:
                     last_reason = f"claimed={claimed_fam}; ran={cmd_name} ({cmd_fam})"
                 continue
 
+            # Command-family relevance: any later failure in the same family invalidates
+            # an earlier passing run, even if the failing command's scope is narrower.
+            if call.exit_code != 0:
+                latest_relevant_ok = False
+                last_reason = f"later_relevant_failure:{raw_cmd} (exit={call.exit_code})"
+                continue
+
             scope_ok, scope_err = _scope_satisfies_claim(
                 claimed_fam, cmd_name, target_args, cited_paths
             )
             if not scope_ok:
-                if call.exit_code == 0:
-                    last_reason = scope_err or f"ran={raw_cmd}"
+                last_reason = scope_err or f"ran={raw_cmd}"
                 continue
 
-            # Chronologically track the latest relevant verification command outcome.
-            if call.exit_code == 0:
-                latest_relevant_ok = True
-            else:
-                latest_relevant_ok = False
-                last_reason = f"later_relevant_failure:{raw_cmd} (exit={call.exit_code})"
+            latest_relevant_ok = True
 
         if latest_relevant_ok is True:
             return GateEvaluation(claims=claims, warnings=tuple(warnings))
@@ -718,6 +723,25 @@ class PremiseFlipGate:
                         if invalidated:
                             all_new_qualify = False
                             reason = f"invalidated_by_mutation:{r}"
+                            break
+
+                        # Deterministic subject association: require explicit subject metadata
+                        # in call.args (`subject` or `subjects`); never infer from filenames.
+                        call_subj = call.args.get("subject")
+                        call_subjs = call.args.get("subjects") or ()
+                        subj_linked = (
+                            bool(prior.subject)
+                            and (
+                                call_subj == prior.subject
+                                or (
+                                    isinstance(call_subjs, (list, tuple, set))
+                                    and prior.subject in call_subjs
+                                )
+                            )
+                        )
+                        if not subj_linked:
+                            all_new_qualify = False
+                            reason = f"unlinked_subject:{prior.subject}"
                             break
 
                         if is_read_call(call) and call.file_path:

@@ -250,7 +250,13 @@ def synthetic_suite() -> tuple[BenchmarkCase, ...]:
                     new_value="3.12",
                     evidence_refs=("tc_13_0",),
                 ),
-                tool_calls=(ToolCallRecord(tool_name="read_file", file_path="src/config.py"),),
+                tool_calls=(
+                    ToolCallRecord(
+                        tool_name="read_file",
+                        args={"subject": "python_version"},
+                        file_path="src/config.py",
+                    ),
+                ),
             ),
             expected_violations=frozenset(),
         ),

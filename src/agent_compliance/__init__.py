@@ -24,6 +24,7 @@ from agent_compliance.eval_harness import (
     build_eval_messages,
     cold_audit_eval_scenarios,
     default_eval_scenarios,
+    matched_context_ladder_scenarios,
     run_eval_harness,
 )
 from agent_compliance.mcp_server import ComplianceMCPServer, summarize_audit_log
@@ -72,6 +73,7 @@ __all__ = [
     "default_eval_scenarios",
     "extract_ci_verify_commands",
     "hard_adversarial_suite",
+    "matched_context_ladder_scenarios",
     "run_eval_harness",
     "run_synthetic_benchmark",
     "strict_repo_gates",

@@ -877,3 +877,17 @@ def test_ci_extract_preserves_unsupported_compound_commands_as_unresolved(tmp_pa
     assert len(reqs_quoted) == 1
     assert reqs_quoted[0].command == 'pytest -k "a | b"'
     assert reqs_quoted[0].condition_kind == "required"
+
+    # Command substitution $(...) and backticks `...` must be preserved as unresolved
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - run: pytest $(printf \"some argument\")\n"
+        "      - run: ruff check . `printf \"src\"`\n"
+        "      - run: python -c 'print(\"$(pytest) `ruff`\")'\n",
+        encoding="utf-8",
+    )
+    reqs_subst = extract_ci_requirements(tmp_path)
+    assert len(reqs_subst) == 2
+    assert all(r.condition_kind == "unresolved" for r in reqs_subst)

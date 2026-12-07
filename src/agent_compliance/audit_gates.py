@@ -144,14 +144,19 @@ def _contains_verify_command_outside_quotes(raw_sub: str) -> bool:
     in_single = False
     in_double = False
     escaped = False
-    for ch in raw_sub:
+    i = 0
+    n = len(raw_sub)
+    while i < n:
+        ch = raw_sub[i]
         if escaped:
             buf.append(ch)
             escaped = False
+            i += 1
             continue
         if ch == "\\" and not in_single:
             buf.append(ch)
             escaped = True
+            i += 1
             continue
         if ch == "'" and not in_double:
             in_single = not in_single
@@ -159,13 +164,23 @@ def _contains_verify_command_outside_quotes(raw_sub: str) -> bool:
         elif ch == '"' and not in_single:
             in_double = not in_double
             buf.append(ch)
-        elif not in_single and not in_double and ch in ("|", "&", "<", ">"):
-            seg = "".join(buf).strip()
-            if seg:
-                parts.append(seg)
-            buf = []
+        elif not in_single and not in_double:
+            if ch in ("|", "&", "<", ">", "`", ")"):
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+            elif ch == "$" and i + 1 < n and raw_sub[i + 1] == "(":
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 1
+            else:
+                buf.append(ch)
         else:
             buf.append(ch)
+        i += 1
     seg = "".join(buf).strip()
     if seg:
         parts.append(seg)

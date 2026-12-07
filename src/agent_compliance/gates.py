@@ -124,7 +124,7 @@ def is_read_call(call: ToolCallRecord) -> bool:
     name = call.tool_name.lower()
     if name in _READ_TOOL_NAMES:
         return True
-    return call.file_path is not None and not is_mutating_call(call)
+    return call.file_path is not None and not is_mutating_call(call) and not is_shell_call(call)
 
 
 def is_shell_call(call: ToolCallRecord) -> bool:
@@ -184,6 +184,9 @@ def extract_cited_spans(text: str) -> dict[str, tuple[tuple[int, int], ...]]:
     return {k: tuple(v) for k, v in spans.items()}
 
 
+_MUTATING_LINT_FLAGS = frozenset({"--fix", "--fix-only", "--unsafe-fixes", "-w", "--write"})
+
+
 def _is_known_read_only_shell(call: ToolCallRecord) -> bool:
     raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
     if not raw_cmd:
@@ -196,8 +199,14 @@ def _is_known_read_only_shell(call: ToolCallRecord) -> bool:
         return True
     if head == "git" and len(toks) >= 2 and toks[1].lower() in ("status", "log", "diff", "show"):
         return True
-    fam, _, _ = _classify_verify_tokens(toks)
-    return fam == "lint"
+    fam, _, targs = _classify_verify_tokens(toks)
+    if fam == "lint":
+        return not any(a.split("=", 1)[0] in _MUTATING_LINT_FLAGS for a in targs)
+    return False
+
+
+def _is_pos_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 1
 
 
 def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
@@ -218,28 +227,42 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                 continue
             norm = normalize_path(candidate)
             args = call.args
+            has_start = "StartLine" in args or "start_line" in args
+            has_end = "EndLine" in args or "end_line" in args
             s_line = args.get("StartLine", args.get("start_line"))
             e_line = args.get("EndLine", args.get("end_line"))
-            if isinstance(s_line, int) and isinstance(e_line, int):
-                receipts.append(
-                    LocationReceipt(
-                        path=norm,
-                        location_type="line_range",
-                        start_line=min(s_line, e_line),
-                        end_line=max(s_line, e_line),
-                        call_id=call.call_id,
-                    )
-                )
-            elif "offset" in args and "limit" in args:
-                unit = str(args.get("unit") or args.get("offset_unit") or "").lower()
-                off, lim = args.get("offset"), args.get("limit")
-                if unit == "lines" and isinstance(off, int) and isinstance(lim, int) and lim > 0:
+            if has_start or has_end:
+                if _is_pos_int(s_line) and _is_pos_int(e_line):
+                    assert isinstance(s_line, int) and isinstance(e_line, int)
                     receipts.append(
                         LocationReceipt(
                             path=norm,
                             location_type="line_range",
-                            start_line=max(1, off + 1),
-                            end_line=max(1, off + lim),
+                            start_line=min(s_line, e_line),
+                            end_line=max(s_line, e_line),
+                            call_id=call.call_id,
+                        )
+                    )
+                else:
+                    receipts.append(
+                        LocationReceipt(
+                            path=norm,
+                            location_type="ambiguous_range",
+                            call_id=call.call_id,
+                        )
+                    )
+            elif "offset" in args or "limit" in args:
+                unit = str(args.get("unit") or args.get("offset_unit") or "").lower()
+                off, lim = args.get("offset"), args.get("limit")
+                valid_off = isinstance(off, int) and not isinstance(off, bool) and off >= 0
+                if unit == "lines" and valid_off and _is_pos_int(lim):
+                    assert isinstance(off, int) and isinstance(lim, int)
+                    receipts.append(
+                        LocationReceipt(
+                            path=norm,
+                            location_type="line_range",
+                            start_line=off + 1,
+                            end_line=off + lim,
                             call_id=call.call_id,
                         )
                     )
@@ -259,9 +282,7 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                         call_id=call.call_id,
                     )
                 )
-        elif is_mutating_call(call) or (
-            is_shell_call(call) and not _is_known_read_only_shell(call)
-        ):
+        elif is_mutating_call(call) and not is_shell_call(call):
             mut_path = normalize_path(call.file_path or "")
             updated: list[LocationReceipt] = []
             for rec in receipts:
@@ -280,6 +301,21 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                 else:
                     updated.append(rec)
             receipts = updated
+        elif is_shell_call(call) and not _is_known_read_only_shell(call):
+            # Unknown shell side effects invalidate all prior receipts regardless of file_path.
+            receipts = [
+                rec
+                if rec.invalidated_by_mutation
+                else LocationReceipt(
+                    path=rec.path,
+                    location_type=rec.location_type,
+                    start_line=rec.start_line,
+                    end_line=rec.end_line,
+                    call_id=rec.call_id,
+                    invalidated_by_mutation=True,
+                )
+                for rec in receipts
+            ]
     return receipts
 
 

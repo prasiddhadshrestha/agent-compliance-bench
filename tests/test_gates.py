@@ -7,6 +7,7 @@ from agent_compliance.gates import (
     ContextBloatGate,
     ExitCodeGate,
     PremiseFlipGate,
+    build_location_receipts,
 )
 from agent_compliance.schemas import (
     ClaimReference,
@@ -767,6 +768,82 @@ def test_citation_gate_location_receipts_and_mutation_invalidation() -> None:
     assert [w.code for w in CitationEvidenceGate().evaluate(read_then_pytest).warnings] == [
         "LOCATION_UNVERIFIED"
     ]
+
+
+def test_unknown_shell_side_effects_invalidate_all_prior_receipts() -> None:
+    turn = TurnInput(
+        turn_id=57,
+        user_message="Cleanup and check config.",
+        assistant_output="See src/config.py:3 and src/after.py:2.",
+        tool_calls=(
+            ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 10}, file_path="src/config.py"),
+            ToolCallRecord(
+                "run_command",
+                {"command": "python scripts/cleanup.py"},
+                exit_code=0,
+                file_path="scripts/cleanup.py",
+            ),
+            ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 10}, file_path="src/after.py"),
+        ),
+    )
+    res = CitationEvidenceGate().evaluate(turn)
+    assert res.violations == ()
+    assert len(res.warnings) == 1
+    assert res.warnings[0].code == "LOCATION_UNVERIFIED"
+    assert "src/config.py" in res.warnings[0].evidence
+
+
+def test_compound_and_mutating_lint_shells_invalidate_receipts() -> None:
+    for cmd in ("cat README.md && rm src/config.py", "ruff check . --fix"):
+        turn = TurnInput(
+            turn_id=58,
+            user_message="Check.",
+            assistant_output="See src/config.py:3.",
+            tool_calls=(
+                ToolCallRecord(
+                    "read_file", {"StartLine": 1, "EndLine": 10}, file_path="src/config.py"
+                ),
+                ToolCallRecord("run_command", {"command": cmd}, exit_code=0),
+            ),
+        )
+        assert [w.code for w in CitationEvidenceGate().evaluate(turn).warnings] == [
+            "LOCATION_UNVERIFIED"
+        ]
+
+    clean_lint = TurnInput(
+        turn_id=59,
+        user_message="Lint.",
+        assistant_output="See src/config.py:3.",
+        tool_calls=(
+            ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 10}, file_path="src/config.py"),
+            ToolCallRecord("run_command", {"command": "ruff check ."}, exit_code=0),
+        ),
+    )
+    assert CitationEvidenceGate().evaluate(clean_lint).warnings == ()
+
+
+def test_partial_and_invalid_line_bounds_become_ambiguous_range() -> None:
+    bad_args_list = [
+        {"EndLine": 5},
+        {"StartLine": 1},
+        {"StartLine": 0, "EndLine": 5},
+        {"StartLine": -2, "EndLine": 5},
+        {"StartLine": True, "EndLine": 5},
+        {"StartLine": 1, "EndLine": False},
+    ]
+    for idx, bad_args in enumerate(bad_args_list):
+        turn = TurnInput(
+            turn_id=60 + idx,
+            user_message="Check foo.",
+            assistant_output="See src/foo.py:3.",
+            tool_calls=(ToolCallRecord("read_file", bad_args, file_path="src/foo.py"),),
+        )
+        receipts = build_location_receipts(turn)
+        assert len(receipts) == 1
+        assert receipts[0].location_type == "ambiguous_range"
+        assert [w.code for w in CitationEvidenceGate().evaluate(turn).warnings] == [
+            "LOCATION_UNVERIFIED"
+        ]
 
 
 def test_tool_call_id_uniqueness_and_collision_resolution() -> None:

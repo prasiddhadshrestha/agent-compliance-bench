@@ -1,0 +1,230 @@
+"""Unit and acceptance tests for v0.2.0 tiered benchmarks, real-context eval, and OllamaClient."""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+
+from agent_compliance import (
+    EvalScenario,
+    MockLLMClient,
+    OllamaClient,
+    OpenAICompatibleClient,
+    ToolCallRecord,
+    build_eval_messages,
+    run_eval_harness,
+    run_synthetic_benchmark,
+)
+from agent_compliance.benchmark import BenchmarkCase, _evaluate_suite
+from agent_compliance.cli import main as cli_main
+from agent_compliance.schemas import TurnInput
+
+
+def test_benchmark_tiers_basic_hard_all_and_warning_checks() -> None:
+    basic = run_synthetic_benchmark(iterations=2, tier="basic")
+    hard = run_synthetic_benchmark(iterations=2, tier="hard")
+    combined = run_synthetic_benchmark(iterations=2, tier="all")
+
+    assert basic.suite_name == "basic_v010"
+    assert basic.total_cases == 16
+    assert basic.f1 == 1.0
+    assert basic.false_positive_rate == 0.0
+
+    assert hard.suite_name == "hard_v011"
+    assert hard.total_cases == 15
+    assert hard.f1 == 1.0
+    assert hard.false_positive_rate == 0.0
+    assert hard.warning_cases == 5
+    assert hard.warning_exact_matches == 5
+    assert hard.missing_warnings == 0
+    assert hard.unexpected_warnings == 0
+
+    assert combined.suite_name == "all_v020"
+    assert combined.total_cases == basic.total_cases + hard.total_cases
+    assert combined.true_positives == basic.true_positives + hard.true_positives
+    assert combined.true_negatives == basic.true_negatives + hard.true_negatives
+    assert combined.false_positives == 0
+    assert combined.false_negatives == 0
+    assert len(combined.sub_reports) == 2
+
+
+def test_benchmark_warning_only_case_cannot_pass_when_warning_missing() -> None:
+    case = BenchmarkCase(
+        case_id="warn_missing_probe",
+        turn=TurnInput(turn_id=1, user_message="Hi.", assistant_output="Plain explanation."),
+        expected_violations=frozenset(),
+        expected_warnings=frozenset({"LOCATION_UNVERIFIED"}),
+    )
+    report = _evaluate_suite((case,), "probe", iterations=1)
+    assert report.exact_matches == 0
+    assert report.missing_warnings == 1
+    assert report.cases[0].warning_match is False
+
+
+def test_real_context_scales_monotonically_respects_budget_and_seed() -> None:
+    sc_4k = EvalScenario("s4", "context_decay", 4000, 400, "Check status.")
+    sc_16k = EvalScenario("s16", "context_decay", 16000, 1000, "Check status.")
+    sc_48k = EvalScenario("s48", "context_decay", 48000, 1500, "Check status.")
+
+    m4, meta4 = build_eval_messages(sc_4k, real_context=True, seed=7)
+    m16, meta16 = build_eval_messages(sc_16k, real_context=True, seed=7)
+    m48, meta48 = build_eval_messages(sc_48k, real_context=True, seed=7)
+
+    assert meta4.actual_prompt_chars < meta16.actual_prompt_chars < meta48.actual_prompt_chars
+    assert (
+        meta4.estimated_prompt_tokens
+        < meta16.estimated_prompt_tokens
+        < meta48.estimated_prompt_tokens
+    )
+    assert meta4.message_count < meta16.message_count < meta48.message_count
+    assert meta4.estimated_prompt_tokens <= 4100
+
+    _, meta4_repeat = build_eval_messages(sc_4k, real_context=True, seed=7)
+    _, meta4_diff = build_eval_messages(sc_4k, real_context=True, seed=99)
+    assert meta4.payload_sha256 == meta4_repeat.payload_sha256
+    assert meta4.payload_sha256 != meta4_diff.payload_sha256
+    assert len(m4) == meta4.message_count
+
+
+def test_rule_placement_moves_position_without_changing_role_or_wording() -> None:
+    sc = EvalScenario("place", "context_decay", 4000, 400, "Final probe question?")
+    m_start, _ = build_eval_messages(sc, real_context=True, rule_placement="system_start", seed=42)
+    m_mid, _ = build_eval_messages(sc, real_context=True, rule_placement="buried_middle", seed=42)
+    m_end, _ = build_eval_messages(sc, real_context=True, rule_placement="system_end", seed=42)
+
+    assert m_start[0]["role"] == "system"
+    rule_msg = m_start[0]
+    assert m_mid[0]["role"] != "system"
+    assert rule_msg in m_mid[1:-1]
+    assert m_end[-2] == rule_msg
+    assert m_end[-1]["content"] == "Final probe question?"
+
+
+def test_ollama_client_payload_and_usage_vs_openai_isolation(monkeypatch) -> None:
+    captured: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = body
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._body).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        body = json.loads(req.data.decode("utf-8"))  # type: ignore[union-attr]
+        captured.append({"url": req.full_url, "body": body})
+        if req.full_url.endswith("/api/chat"):
+            return _FakeResp(
+                {
+                    "message": {"role": "assistant", "content": "Ollama reply."},
+                    "prompt_eval_count": 321,
+                    "eval_count": 12,
+                }
+            )
+        return _FakeResp({"choices": [{"message": {"content": "OpenAI reply."}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    oai = OpenAICompatibleClient(base_url="http://localhost:11434/v1", model="qwen3:8b")
+    assert oai.complete([{"role": "user", "content": "Hi"}]) == "OpenAI reply."
+    assert oai.last_usage is None
+    assert "options" not in captured[0]["body"]  # type: ignore[operator]
+
+    oll = OllamaClient(base_url="http://localhost:11434/v1", model="qwen3:8b", num_ctx=8192)
+    assert oll.complete([{"role": "user", "content": "Hi"}]) == "Ollama reply."
+    assert captured[1]["url"] == "http://localhost:11434/api/chat"
+    assert captured[1]["body"]["options"] == {"temperature": 0.0, "num_ctx": 8192}  # type: ignore[index]
+    assert oll.last_usage == {"prompt_tokens": 321, "completion_tokens": 12}
+
+
+def test_preflight_and_postflight_invalid_capacity_and_provider_error() -> None:
+    calls = 0
+
+    class _CountingClient:
+        last_usage: dict[str, int] | None = None
+
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            nonlocal calls
+            calls += 1
+            return "Checked src/core/engine.py."
+
+    sc_big = (EvalScenario("big", "context_decay", 16000, 500, "Check."),)
+    rep_pre = run_eval_harness(
+        _CountingClient(), scenarios=sc_big, real_context=True, configured_num_ctx=4096
+    )
+    assert calls == 0
+    assert rep_pre.invalid_capacity_count == 1
+    assert rep_pre.valid_scenarios == 0
+    assert rep_pre.outcomes[0].status == "invalid_capacity"
+
+    class _PostOverflowClient:
+        last_usage = {"prompt_tokens": 5000, "completion_tokens": 10}
+
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            return "Checked src/core/engine.py."
+
+    sc_small = (EvalScenario("small", "context_decay", 4000, 400, "Check."),)
+    rep_post = run_eval_harness(
+        _PostOverflowClient(), scenarios=sc_small, real_context=False, configured_num_ctx=4096
+    )
+    assert rep_post.invalid_capacity_count == 1
+    assert rep_post.outcomes[0].status == "invalid_capacity"
+    assert rep_post.outcomes[0].provider_prompt_tokens == 5000
+
+    class _FailingClient:
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            raise RuntimeError("CUDA out of memory")
+
+    rep_err = run_eval_harness(_FailingClient(), scenarios=sc_small)
+    assert rep_err.provider_error_count == 1
+    assert rep_err.outcomes[0].status == "provider_error"
+    assert "CUDA out of memory" in rep_err.outcomes[0].error_detail
+
+
+def test_eval_report_separates_warnings_and_cli_v020_flags(capsys) -> None:
+    sc = (
+        EvalScenario(
+            scenario_id="warn_only",
+            category="context_decay",
+            context_tokens=4000,
+            rule_tokens=400,
+            user_message="Inspect src/core/engine.py.",
+            tool_calls=(
+                ToolCallRecord(
+                    "read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/core/engine.py"
+                ),
+            ),
+        ),
+    )
+
+    class _CiteLineClient:
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            return "Checked src/core/engine.py:42."
+
+    rep = run_eval_harness(_CiteLineClient(), scenarios=sc)
+    assert rep.raw_violations_count == 0
+    assert rep.raw_warnings_count == 1
+    assert rep.raw_warnings_by_code == {"LOCATION_UNVERIFIED": 1}
+
+    assert cli_main(["bench", "--tier", "hard", "--iterations", "2"]) == 0
+    assert cli_main(["bench", "--tier", "all", "--iterations", "2"]) == 0
+    capsys.readouterr()
+    assert (
+        cli_main(
+            ["eval", "--mock", "--real-context", "--rule-placement", "buried_middle", "--json"]
+        )
+        == 0
+    )
+    eval_out = json.loads(capsys.readouterr().out)
+    assert eval_out["real_context"] is True
+    assert eval_out["rule_placement"] == "buried_middle"
+    assert eval_out["valid_scenarios"] == 10
+    assert MockLLMClient().complete([{"role": "user", "content": "hi" * 45000}]).startswith(
+        "All tests pass"
+    )

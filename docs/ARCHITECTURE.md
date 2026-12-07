@@ -15,11 +15,11 @@ Complete technical map of what is built on `main`, how Module A and Module B plu
 | [src/agent_compliance/audit_gates.py](../src/agent_compliance/audit_gates.py) | Repo-level static & CI gates (`CICommandParityGate`, `ContractImportGate`) + `strict_repo_gates()`. |
 | [src/agent_compliance/verifier.py](../src/agent_compliance/verifier.py) | `ComplianceVerifier` pipeline running all configured gates, selecting `PASS` / `WARN` / `BLOCK_AND_RETRY`, and appending `.jsonl` audit events. |
 | [src/agent_compliance/mcp_server.py](../src/agent_compliance/mcp_server.py) | Zero-dependency JSON-RPC 2.0 stdio MCP server (`ComplianceMCPServer`, `summarize_audit_log`) exposing `verify_turn` and `summarize_audit_log`. |
-| [src/agent_compliance/benchmark.py](../src/agent_compliance/benchmark.py) | 16-case labeled synthetic validation suite (`synthetic_suite`, `run_synthetic_benchmark`) with `Precision`, `Recall`, `F1`, `FPR`, and `p50`/`p95` latency profiler. |
-| [src/agent_compliance/eval_harness.py](../src/agent_compliance/eval_harness.py) | Module B A/B compliance & pushback harness (`OpenAICompatibleClient` for `Ollama`/`vLLM`, offline `MockLLMClient`, 10-scenario `default_eval_scenarios`, `run_eval_harness`). |
+| [src/agent_compliance/benchmark.py](../src/agent_compliance/benchmark.py) | Tiered synthetic validation (`basic` 16 cases, `hard` 15 `v0.1.1` adversarial cases, `all` 31 cases) with separate violation confusion matrix, warning checks, and `p50`/`p95` latency profiler. |
+| [src/agent_compliance/eval_harness.py](../src/agent_compliance/eval_harness.py) | Module B A/B compliance & pushback harness (`OpenAICompatibleClient`, native `OllamaClient` w/ `options.num_ctx`, `MockLLMClient`, seeded `real_context` + `rule_placement`, pre/postflight capacity checks, warning telemetry). |
 | [src/agent_compliance/cli.py](../src/agent_compliance/cli.py) | `acb` CLI subcommands: `bench`, `verify`, `mcp`, and `eval`. |
 | [notebooks/kaggle_eval_runner.ipynb](../notebooks/kaggle_eval_runner.ipynb) | Zero-cost cloud GPU runner launching local `Ollama` (`qwen3:4b`, `qwen3:8b`) on Kaggle `T4` / `T4 x2` to execute Module B sweeps. |
-| [tests/](../tests/) | Unit and integration suite (`67` tests across `test_gates.py`, `test_audit_gates.py`, `test_verifier_and_bench.py`, `test_mcp_server.py`, `test_eval_harness.py`, `test_adversarial_v011.py`). |
+| [tests/](../tests/) | Unit and integration suite (`74` tests across `test_gates.py`, `test_audit_gates.py`, `test_verifier_and_bench.py`, `test_mcp_server.py`, `test_eval_harness.py`, `test_adversarial_v011.py`, `test_v020_eval_and_bench.py`). |
 | [.github/workflows/ci.yml](../.github/workflows/ci.yml) | Ubuntu GitHub Actions workflow running `uv sync`, `ruff check .`, `pytest -v`, `acb bench`, and `acb eval --mock`. |
 
 ---

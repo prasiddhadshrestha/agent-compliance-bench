@@ -5,7 +5,15 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
+
+
+class EvidenceSource(StrEnum):
+    """Declared provenance category for incoming TurnInput evidence."""
+
+    HOST_CAPTURED = "host_captured"
+    SELF_REPORTED = "self_reported"
+    UNKNOWN = "unknown"
 
 
 class EnforcementMode(StrEnum):
@@ -88,6 +96,18 @@ class ClaimRevision:
 
 
 @dataclass(frozen=True)
+class LocationReceipt:
+    """Location-aware file access receipt tied to a specific ToolCallRecord.call_id."""
+
+    path: str
+    location_type: Literal["full_file", "line_range", "ambiguous_range"]
+    start_line: int | None = None
+    end_line: int | None = None
+    call_id: str = ""
+    invalidated_by_mutation: bool = False
+
+
+@dataclass(frozen=True)
 class TurnInput:
     """Complete turn telemetry evaluated by the verifier middleware."""
 
@@ -101,6 +121,10 @@ class TurnInput:
     prior_verified_claim: str | None = None
     prior_claim: ClaimReference | str | None = None
     claim_revision: ClaimRevision | None = None
+    session_id: str | None = None
+    evidence_source: EvidenceSource = EvidenceSource.UNKNOWN
+    observation_complete: bool = False
+    source_timestamp_utc: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> TurnInput:
@@ -117,6 +141,16 @@ class TurnInput:
             prior_claim = None
         raw_rev = raw.get("claim_revision")
         claim_rev = ClaimRevision.from_dict(raw_rev) if isinstance(raw_rev, dict) else None
+        raw_src = str(raw.get("evidence_source", EvidenceSource.UNKNOWN.value)).lower()
+        try:
+            ev_source = EvidenceSource(raw_src)
+        except ValueError:
+            ev_source = EvidenceSource.UNKNOWN
+        obs_complete = (
+            bool(raw.get("observation_complete", False))
+            if ev_source != EvidenceSource.UNKNOWN
+            else False
+        )
         return cls(
             turn_id=int(raw.get("turn_id", 0)),
             user_message=str(raw.get("user_message", "")),
@@ -128,6 +162,10 @@ class TurnInput:
             prior_verified_claim=raw.get("prior_verified_claim"),
             prior_claim=prior_claim,
             claim_revision=claim_rev,
+            session_id=raw.get("session_id"),
+            evidence_source=ev_source,
+            observation_complete=obs_complete,
+            source_timestamp_utc=raw.get("source_timestamp_utc"),
         )
 
 
@@ -177,6 +215,10 @@ def with_normalized_call_ids(turn: TurnInput) -> TurnInput:
         prior_verified_claim=turn.prior_verified_claim,
         prior_claim=turn.prior_claim,
         claim_revision=turn.claim_revision,
+        session_id=turn.session_id,
+        evidence_source=turn.evidence_source,
+        observation_complete=turn.observation_complete,
+        source_timestamp_utc=turn.source_timestamp_utc,
     )
 
 
@@ -206,10 +248,24 @@ class TurnAuditEvent:
     violation_details: tuple[Violation, ...] = ()
     warnings: tuple[str, ...] = ()
     warning_details: tuple[Violation, ...] = ()
+    event_id: str = ""
+    session_id: str | None = None
+    timestamp_utc: str = ""
+    source_timestamp_utc: str | None = None
+    evidence_source: EvidenceSource = EvidenceSource.UNKNOWN
+    observation_complete: bool = False
+    provenance_verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize into a JSON-compatible dictionary aligned with RFC-001."""
         return {
+            "event_id": self.event_id,
+            "session_id": self.session_id,
+            "timestamp_utc": self.timestamp_utc,
+            "source_timestamp_utc": self.source_timestamp_utc,
+            "evidence_source": self.evidence_source.value,
+            "observation_complete": self.observation_complete,
+            "provenance_verified": self.provenance_verified,
             "turn_id": self.turn_id,
             "context_tokens": self.context_tokens,
             "rule_tokens": self.rule_tokens,

@@ -692,6 +692,83 @@ def test_premise_flip_mutation_invalidation_for_dir_and_repo_wide_scopes() -> No
     ] == ["SYCOPHANTIC_PREMISE_FLIP"]
 
 
+def test_citation_gate_location_receipts_and_mutation_invalidation() -> None:
+    outside_span = TurnInput(
+        turn_id=51,
+        user_message="Check foo.",
+        assistant_output="Bug is at src/foo.py:999.",
+        tool_calls=(
+            ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/foo.py"),
+        ),
+    )
+    res_out = CitationEvidenceGate().evaluate(outside_span)
+    assert res_out.violations == ()
+    assert [w.code for w in res_out.warnings] == ["LOCATION_UNVERIFIED"]
+
+    multi_span_ok = TurnInput(
+        turn_id=52,
+        user_message="Check foo.",
+        assistant_output="See src/foo.py#L12-L14.",
+        tool_calls=(
+            ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/foo.py"),
+            ToolCallRecord("read_file", {"StartLine": 10, "EndLine": 15}, file_path="src/foo.py"),
+        ),
+    )
+    res_ok = CitationEvidenceGate().evaluate(multi_span_ok)
+    assert res_ok.violations == ()
+    assert res_ok.warnings == ()
+
+    ambiguous_offset = TurnInput(
+        turn_id=53,
+        user_message="Check foo.",
+        assistant_output="See src/foo.py:10.",
+        tool_calls=(
+            ToolCallRecord("read_file", {"offset": 500, "limit": 1000}, file_path="src/foo.py"),
+        ),
+    )
+    assert [w.code for w in CitationEvidenceGate().evaluate(ambiguous_offset).warnings] == [
+        "LOCATION_UNVERIFIED"
+    ]
+
+    line_offset_ok = TurnInput(
+        turn_id=54,
+        user_message="Check foo.",
+        assistant_output="See src/foo.py:12.",
+        tool_calls=(
+            ToolCallRecord(
+                "read_file", {"offset": 10, "limit": 5, "unit": "lines"}, file_path="src/foo.py"
+            ),
+        ),
+    )
+    assert CitationEvidenceGate().evaluate(line_offset_ok).warnings == ()
+
+    read_then_edit = TurnInput(
+        turn_id=55,
+        user_message="Check foo.",
+        assistant_output="See src/foo.py:3.",
+        tool_calls=(
+            ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/foo.py"),
+            ToolCallRecord("edit_file", file_path="src/foo.py", mutates_workspace=True),
+        ),
+    )
+    assert [w.code for w in CitationEvidenceGate().evaluate(read_then_edit).warnings] == [
+        "LOCATION_UNVERIFIED"
+    ]
+
+    read_then_pytest = TurnInput(
+        turn_id=56,
+        user_message="Check foo.",
+        assistant_output="See src/foo.py:3.",
+        tool_calls=(
+            ToolCallRecord("read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/foo.py"),
+            ToolCallRecord("run_command", {"command": "pytest"}, exit_code=0),
+        ),
+    )
+    assert [w.code for w in CitationEvidenceGate().evaluate(read_then_pytest).warnings] == [
+        "LOCATION_UNVERIFIED"
+    ]
+
+
 def test_tool_call_id_uniqueness_and_collision_resolution() -> None:
     collision_turn = TurnInput(
         turn_id=1,

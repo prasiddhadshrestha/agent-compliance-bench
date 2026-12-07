@@ -55,6 +55,7 @@ def test_mcp_verify_turn_and_summarize_audit_log(tmp_path: Path) -> None:
                             "mutates_workspace": True,
                         },
                         {"tool_name": "run_command", "args": {"command": "pytest"}, "exit_code": 0},
+                        {"tool_name": "read_file", "file_path": "src/app.py"},
                     ],
                 },
             },
@@ -107,7 +108,74 @@ def test_mcp_verify_turn_and_summarize_audit_log(tmp_path: Path) -> None:
         "UNREAD_FILE_CITATION": 1,
         "UNVERIFIED_TEST_PASS": 1,
     }
+    assert summary["warning_counts"] == {}
+    assert summary["evidence_source_counts"] == {"self_reported": 2}
     assert summary["avg_rule_ratio"] == 0.075
+
+
+def test_mcp_forces_self_reported_provenance_even_when_spoofed(tmp_path: Path) -> None:
+    log_path = tmp_path / "prov.jsonl"
+    server = ComplianceMCPServer(audit_log_path=log_path)
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_turn",
+                "arguments": {
+                    "turn_id": 1,
+                    "session_id": "sess-abc",
+                    "user_message": "Hi",
+                    "assistant_output": "Done.",
+                    "evidence_source": "host_captured",
+                    "observation_complete": True,
+                },
+            },
+        }
+    )
+    assert resp is not None
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    assert payload["evidence_source"] == "self_reported"
+    assert payload["observation_complete"] is False
+    assert payload["provenance_verified"] is False
+    assert payload["session_id"] == "sess-abc"
+    assert len(payload["event_id"]) == 32
+    assert payload["timestamp_utc"]
+
+
+def test_summarize_audit_log_preserves_legacy_jsonl_as_unknown(tmp_path: Path) -> None:
+    legacy_log = tmp_path / "legacy.jsonl"
+    legacy_log.write_text(
+        json.dumps(
+            {
+                "turn_id": 1,
+                "context_tokens": 1000,
+                "rule_tokens": 100,
+                "tool_calls": [],
+                "exit_codes": [],
+                "files_read": [],
+                "claims_detected": [],
+                "violations": [],
+                "enforcement_action": "PASS",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    server = ComplianceMCPServer(audit_log_path=legacy_log)
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {"name": "summarize_audit_log", "arguments": {}},
+        }
+    )
+    assert resp is not None
+    summary = json.loads(resp["result"]["content"][0]["text"])
+    assert summary["total_turns"] == 1
+    assert summary["evidence_source_counts"] == {"unknown": 1}
 
 
 def test_mcp_stream_loop_and_error_codes() -> None:

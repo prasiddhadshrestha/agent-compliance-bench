@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from agent_compliance.audit_gates import strict_repo_gates
-from agent_compliance.schemas import EnforcementAction, EnforcementMode, TurnInput
+from agent_compliance.schemas import (
+    EnforcementAction,
+    EnforcementMode,
+    EvidenceSource,
+    TurnInput,
+)
 from agent_compliance.verifier import ComplianceVerifier
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -46,6 +51,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "context_tokens": {"type": "integer"},
                 "rule_tokens": {"type": "integer"},
                 "prior_verified_claim": {"type": ["string", "null"]},
+                "session_id": {"type": ["string", "null"]},
                 "mode": {"type": "string", "enum": ["strict", "passive"]},
                 "workspace_root": {"type": ["string", "null"]},
             },
@@ -82,6 +88,8 @@ def summarize_audit_log(log_path: str | Path) -> dict[str, Any]:
             "warn_count": 0,
             "block_count": 0,
             "violation_counts": {},
+            "warning_counts": {},
+            "evidence_source_counts": {},
             "avg_rule_ratio": 0.0,
         }
 
@@ -90,6 +98,8 @@ def summarize_audit_log(log_path: str | Path) -> dict[str, Any]:
     warn_cnt = 0
     block_cnt = 0
     violations: Counter[str] = Counter()
+    warnings: Counter[str] = Counter()
+    ev_sources: Counter[str] = Counter()
     ratios: list[float] = []
 
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -108,6 +118,11 @@ def summarize_audit_log(log_path: str | Path) -> dict[str, Any]:
 
         for code in record.get("violations", ()):
             violations[str(code)] += 1
+        for wcode in record.get("warnings", ()):
+            warnings[str(wcode)] += 1
+        # Legacy JSONL records without evidence_source stay 'unknown' (never upgraded to trusted).
+        ev_src = str(record.get("evidence_source") or EvidenceSource.UNKNOWN.value)
+        ev_sources[ev_src] += 1
 
         ctx = int(record.get("context_tokens", 0) or 0)
         rule = int(record.get("rule_tokens", 0) or 0)
@@ -122,6 +137,8 @@ def summarize_audit_log(log_path: str | Path) -> dict[str, Any]:
         "warn_count": warn_cnt,
         "block_count": block_cnt,
         "violation_counts": dict(sorted(violations.items())),
+        "warning_counts": dict(sorted(warnings.items())),
+        "evidence_source_counts": dict(sorted(ev_sources.items())),
         "avg_rule_ratio": avg_ratio,
     }
 
@@ -159,7 +176,12 @@ class ComplianceMCPServer:
             gates=strict_repo_gates(ws) if ws else None,
             audit_log_path=self.audit_log_path,
         )
-        turn = TurnInput.from_dict(arguments)
+        # MCP boundary unconditionally forces SELF_REPORTED provenance; caller JSON cannot
+        # promote incoming MCP evidence to host_captured or observation_complete=True.
+        sanitized = dict(arguments)
+        sanitized["evidence_source"] = EvidenceSource.SELF_REPORTED.value
+        sanitized["observation_complete"] = False
+        turn = TurnInput.from_dict(sanitized)
         event = verifier.evaluate(turn)
         return {
             "content": [{"type": "text", "text": event.to_json(indent=2)}],

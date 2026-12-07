@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_compliance.gates import ComplianceGate, default_gates, extract_read_paths, is_shell_call
 from agent_compliance.schemas import (
     EnforcementAction,
     EnforcementMode,
+    EvidenceSource,
     TurnAuditEvent,
     TurnInput,
     Violation,
@@ -61,6 +64,11 @@ class ComplianceVerifier:
             if is_shell_call(call) and call.exit_code is not None
         )
 
+        obs_complete = (
+            norm_turn.observation_complete
+            if norm_turn.evidence_source != EvidenceSource.UNKNOWN
+            else False
+        )
         event = TurnAuditEvent(
             turn_id=norm_turn.turn_id,
             context_tokens=norm_turn.context_tokens,
@@ -74,6 +82,13 @@ class ComplianceVerifier:
             violation_details=tuple(violations),
             warnings=tuple(w.code for w in warnings),
             warning_details=tuple(warnings),
+            event_id=uuid.uuid4().hex,
+            session_id=norm_turn.session_id,
+            timestamp_utc=datetime.now(UTC).isoformat(),
+            source_timestamp_utc=norm_turn.source_timestamp_utc,
+            evidence_source=norm_turn.evidence_source,
+            observation_complete=obs_complete,
+            provenance_verified=False,
         )
 
         if self.audit_log_path is not None:

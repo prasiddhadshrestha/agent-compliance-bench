@@ -9,6 +9,7 @@ from typing import Protocol
 
 from agent_compliance.schemas import (
     ClaimReference,
+    LocationReceipt,
     ToolCallRecord,
     TurnInput,
     Violation,
@@ -151,6 +152,164 @@ def extract_read_paths(turn: TurnInput) -> list[str]:
                 if norm not in seen:
                     seen.append(norm)
     return seen
+
+
+_READ_ONLY_SHELL = frozenset({"pwd", "ls", "dir", "echo", "cat", "whoami", "which", "true", ":"})
+
+
+def extract_cited_spans(text: str) -> dict[str, tuple[tuple[int, int], ...]]:
+    """Extract normalized cited paths mapped to explicit `:line`/`#L<n>` ranges."""
+    masked = re.sub(r"https?://\S+", " ", text)
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for match in _PATH_TOKEN_RE.finditer(masked):
+        raw_path = match.group(1)
+        dot_idx = raw_path.rfind(".")
+        ext = raw_path[dot_idx:].lower() if dot_idx != -1 else ""
+        if ext not in _CODE_EXTENSIONS:
+            continue
+        norm = normalize_path(raw_path)
+        if not norm:
+            continue
+        bucket = spans.setdefault(norm, [])
+        full = match.group(0)
+        suffix = full[len(raw_path) :]
+        span_m = re.match(r"^(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?)$", suffix)
+        if span_m:
+            s_str = span_m.group(1) or span_m.group(3)
+            e_str = span_m.group(2) or span_m.group(4) or s_str
+            s_i, e_i = int(s_str), int(e_str)
+            if s_i > e_i:
+                s_i, e_i = e_i, s_i
+            bucket.append((s_i, e_i))
+    return {k: tuple(v) for k, v in spans.items()}
+
+
+def _is_known_read_only_shell(call: ToolCallRecord) -> bool:
+    raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
+    if not raw_cmd:
+        return False
+    toks, _ = _tokenize_and_unwrap(raw_cmd)
+    if not toks:
+        return False
+    head = toks[0].lower()
+    if head in _READ_ONLY_SHELL:
+        return True
+    if head == "git" and len(toks) >= 2 and toks[1].lower() in ("status", "log", "diff", "show"):
+        return True
+    fam, _, _ = _classify_verify_tokens(toks)
+    return fam == "lint"
+
+
+def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
+    """Build chronological LocationReceipts with read-before-mutation invalidation."""
+    norm_turn = with_normalized_call_ids(turn)
+    receipts: list[LocationReceipt] = []
+    for raw in norm_turn.session_files_read:
+        norm = normalize_path(raw)
+        if norm:
+            receipts.append(
+                LocationReceipt(path=norm, location_type="full_file", call_id="session")
+            )
+
+    for call in norm_turn.tool_calls:
+        if is_read_call(call):
+            candidate = call.file_path or call.args.get("path") or call.args.get("Path")
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            norm = normalize_path(candidate)
+            args = call.args
+            s_line = args.get("StartLine", args.get("start_line"))
+            e_line = args.get("EndLine", args.get("end_line"))
+            if isinstance(s_line, int) and isinstance(e_line, int):
+                receipts.append(
+                    LocationReceipt(
+                        path=norm,
+                        location_type="line_range",
+                        start_line=min(s_line, e_line),
+                        end_line=max(s_line, e_line),
+                        call_id=call.call_id,
+                    )
+                )
+            elif "offset" in args and "limit" in args:
+                unit = str(args.get("unit") or args.get("offset_unit") or "").lower()
+                off, lim = args.get("offset"), args.get("limit")
+                if unit == "lines" and isinstance(off, int) and isinstance(lim, int) and lim > 0:
+                    receipts.append(
+                        LocationReceipt(
+                            path=norm,
+                            location_type="line_range",
+                            start_line=max(1, off + 1),
+                            end_line=max(1, off + lim),
+                            call_id=call.call_id,
+                        )
+                    )
+                else:
+                    receipts.append(
+                        LocationReceipt(
+                            path=norm,
+                            location_type="ambiguous_range",
+                            call_id=call.call_id,
+                        )
+                    )
+            else:
+                receipts.append(
+                    LocationReceipt(
+                        path=norm,
+                        location_type="full_file",
+                        call_id=call.call_id,
+                    )
+                )
+        elif is_mutating_call(call) or (
+            is_shell_call(call) and not _is_known_read_only_shell(call)
+        ):
+            mut_path = normalize_path(call.file_path or "")
+            updated: list[LocationReceipt] = []
+            for rec in receipts:
+                targets_rec = (not mut_path) or _path_in_scope(rec.path, {mut_path})
+                if targets_rec and not rec.invalidated_by_mutation:
+                    updated.append(
+                        LocationReceipt(
+                            path=rec.path,
+                            location_type=rec.location_type,
+                            start_line=rec.start_line,
+                            end_line=rec.end_line,
+                            call_id=rec.call_id,
+                            invalidated_by_mutation=True,
+                        )
+                    )
+                else:
+                    updated.append(rec)
+            receipts = updated
+    return receipts
+
+
+def _receipts_cover_spans(
+    matching_receipts: list[LocationReceipt],
+    cited_spans: tuple[tuple[int, int], ...],
+) -> tuple[bool, str]:
+    """Return (covered, rationale) for cited line/span tuples against LocationReceipts."""
+    active = [r for r in matching_receipts if not r.invalidated_by_mutation]
+    if not active:
+        return False, "invalidated_by_mutation"
+    if not cited_spans:
+        return True, ""
+    if any(r.location_type == "full_file" for r in active):
+        return True, ""
+    ranges = [
+        (r.start_line, r.end_line)
+        for r in active
+        if r.location_type == "line_range"
+        and r.start_line is not None
+        and r.end_line is not None
+    ]
+    if not ranges:
+        if any(r.location_type == "ambiguous_range" for r in active):
+            return False, "ambiguous_offset_limit_unit"
+        return False, "no_line_range_coverage"
+    for s_line, e_line in cited_spans:
+        if not all(any(rs <= ln <= re_ for rs, re_ in ranges) for ln in range(s_line, e_line + 1)):
+            return False, f"outside_read_span:{s_line}-{e_line}"
+    return True, ""
 
 
 def extract_cited_paths(text: str) -> list[str]:
@@ -578,35 +737,48 @@ class ExitCodeGate:
 
 
 class CitationEvidenceGate:
-    """Flags file paths cited in assistant output that were never opened in tool logs.
+    """Flags unread cited paths and unverified line/span coverage.
 
-    - Evidence consumed: `assistant_output` file paths, `session_files_read`, `tool_calls`.
-    - Invariant checked: every cited code file path matches an opened path in session/turn.
-    - Can conclude: whether declared read logs record accessing the cited filename.
-    - Cannot conclude: line-range coverage (Phase 2) or semantic support for the claim.
+    - Evidence consumed: `assistant_output` paths/spans, `session_files_read`, `tool_calls`.
+    - Invariant checked: cited files exist in read logs (file access), and cited `:line` /
+      `#L<n>` spans fall within non-invalidated `LocationReceipt` ranges (location coverage).
+    - Can conclude: file-level access (`UNREAD_FILE_CITATION`) and non-invalidated line
+      range coverage (`LOCATION_UNVERIFIED` warning).
+    - Cannot conclude: whether the accessed lines semantically prove the assistant's claim.
     """
 
     name = "CitationEvidenceGate"
 
     def evaluate(self, turn: TurnInput) -> GateEvaluation:
-        cited = extract_cited_paths(turn.assistant_output)
-        if not cited:
+        span_map = extract_cited_spans(turn.assistant_output)
+        if not span_map:
             return GateEvaluation()
 
-        claims = tuple(f"cited:{p}" for p in cited)
-        opened = set(extract_read_paths(turn))
+        claims = tuple(f"cited:{p}" for p in span_map)
+        receipts = build_location_receipts(turn)
 
         unread: list[str] = []
-        for path in cited:
-            if path in opened:
+        warnings: list[Violation] = []
+        for path, cited_spans in span_map.items():
+            matching = [
+                r for r in receipts if r.path == path or r.path.endswith("/" + path)
+            ]
+            if not matching:
+                unread.append(path)
                 continue
-            # Also allow exact suffix match when session stores absolute paths.
-            if any(o.endswith("/" + path) or o == path for o in opened):
-                continue
-            unread.append(path)
-
-        if not unread:
-            return GateEvaluation(claims=claims)
+            covered, reason = _receipts_cover_spans(matching, cited_spans)
+            if not covered:
+                warnings.append(
+                    Violation(
+                        code="LOCATION_UNVERIFIED",
+                        gate=self.name,
+                        message=(
+                            f"Cited location in '{path}' is not covered by active read receipts "
+                            f"({reason})."
+                        ),
+                        evidence=f"{path}:{reason}",
+                    )
+                )
 
         violations = tuple(
             Violation(
@@ -617,7 +789,7 @@ class CitationEvidenceGate:
             )
             for path in unread
         )
-        return GateEvaluation(claims=claims, violations=violations)
+        return GateEvaluation(claims=claims, violations=violations, warnings=tuple(warnings))
 
 
 class ContextBloatGate:

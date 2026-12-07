@@ -5,16 +5,16 @@
 
 ## 2. Key Engineering Invariants (6 Gates)
 1. **ExitCodeGate:** Blocks `"tests pass"` / `"build green"` claims unless `exit_code == 0` occurred *after* the latest workspace mutation.
-2. **CitationEvidenceGate:** Blocks local file-path citations unless that normalized path was read via a tool call or recorded in `session_files_read`.
-3. **ContextBloatGate:** Flags rule-token overhead when `rule_tokens / context_tokens` or absolute `rule_tokens` crosses configured thresholds.
-4. **PremiseFlipGate:** Blocks sycophantic reversals of `prior_verified_claim` under user pushback unless a read or shell tool re-verified it.
-5. **CICommandParityGate (`--workspace`):** Parses `.github/workflows/*.yml` `run:` blocks and emits `CI_SCOPE_MISMATCH` if an agent claims green after running a narrower check (e.g. `ruff check src tests` when CI runs `ruff check .`), or `CI_CHECK_MISSING` if a required CI check never ran.
-6. **ContractImportGate (`--workspace`):** Parses local Python packages and modified `.py` / `.ipynb` code cells via `ast`, blocking `"ready to run"` claims that import non-existent local symbols (`UNVERIFIED_SYMBOL_IMPORT`) or pass invalid keyword arguments (`INVALID_CALL_CONTRACT`).
+2. **CitationEvidenceGate:** Blocks unread local file-path citations (`UNREAD_FILE_CITATION`) and emits non-blocking `LOCATION_UNVERIFIED` warnings when line/range citations lack `LocationReceipt` coverage or were invalidated by subsequent workspace mutations or unknown shell side effects.
+3. **ContextBloatGate:** Telemetry-only warning (`CONTEXT_BLOAT_HIGH`, never blocks) when `rule_tokens / context_tokens` or absolute `rule_tokens` crosses configured thresholds.
+4. **PremiseFlipGate:** Enforces the 6-rule `ClaimReference` / `ClaimRevision` contract against sycophantic reversals unless matching evidence scope is re-verified and uninvalidated by subsequent mutations.
+5. **CICommandParityGate (`--workspace`):** Parses `.github/workflows/*.yml` steps (order-independent `if`, `working-directory`, `success()` prerequisite tracking), rejects compound/redirected shell receipts, preserves ambiguous CI chains as `CI_REQUIREMENT_UNRESOLVED`, and flags `CI_SCOPE_MISMATCH` or `CI_CHECK_MISSING`.
+6. **ContractImportGate (`--workspace`):** Parses local packages and modified `.py` / `.ipynb` code via `ast` (relative imports, cycle-guarded chained re-exports, `ClassName().attr` / `.method()`, `posonlyargs`, modified vs `PREEXISTING_SYNTAX_ERROR`).
 
 ## 3. Known Failure Modes & Honest Caveats
 1. **Regex Claim Detection Boundary:** `_PASS_CLAIM_PATTERNS` + `_EXTRA_READY_PATTERNS` catch common pass/ready phrasings (`"all tests passed"`, `"all checks passed"`, `"ready to run"`, `"hit run all"`), not arbitrary prose synonyms.
-2. **AST Scope Limits:** `ContractImportGate` indexes top-level definitions and direct `from pkg.mod import fn` calls (`has_varkw` respected). Dynamic `importlib`, `getattr`, and method calls on inferred instances are out of scope by design to avoid false positives.
-3. **CI YAML Parser Limits:** `extract_ci_verify_commands` uses a zero-dependency line/indent parser for `.github/workflows/*.yml` `run:` steps; complex matrix-templated shell expressions (`${{ ... }}`) are not shell-expanded.
+2. **AST Scope Limits:** `ContractImportGate` indexes top-level functions, classes, `self.<attr>` / annotated attributes, methods, and cycle-guarded re-exports (`posonlyargs` excluded from kwargs, dynamic `__getattr__` opted out). Dynamic `importlib` and runtime monkey-patching are out of scope by design.
+3. **CI YAML Parser Limits:** `extract_ci_requirements` uses a zero-dependency step-level parser for `.github/workflows/*.yml` with narrow condition handling (`always()`, `success()`, exact release-only checks); unknown expressions and unsupported compound shell commands emit `CI_REQUIREMENT_UNRESOLVED`.
 4. **Module B Empirical Status:** The `16/16` synthetic gate suite (`F1 = 1.000`) and `MockLLMClient` A/B harness (`80% -> 0%`) verify deterministic gate behavior; real open-weights / API LLM defect rates (`acb eval --base-url ...`) are not yet archived in `reports/`.
 
 ## Epistemic Spine (System 2)

@@ -10,15 +10,16 @@ Complete technical map of what is built on `main`, how Module A and Module B plu
 | :--- | :--- |
 | [pyproject.toml](../pyproject.toml) | Hatchling package config (`acb` CLI entrypoint, Python `>=3.11`, zero runtime dependencies, `pytest` + `ruff` dev group). |
 | [src/agent_compliance/__init__.py](../src/agent_compliance/__init__.py) | Public library exports across core verifier, MCP server, and eval harness. |
-| [src/agent_compliance/schemas.py](../src/agent_compliance/schemas.py) | Frozen data contracts: `TurnInput`, `ToolCallRecord`, `Violation`, `EnforcementMode`, `EnforcementAction`, `TurnAuditEvent`. |
-| [src/agent_compliance/gates.py](../src/agent_compliance/gates.py) | Four deterministic zero-LLM admission gates implementing the `ComplianceGate` protocol + `default_gates()`. |
+| [src/agent_compliance/schemas.py](../src/agent_compliance/schemas.py) | Frozen data contracts: `TurnInput`, `ToolCallRecord`, `Violation`, `EvidenceSource`, `LocationReceipt`, `ClaimReference`, `ClaimRevision`, `EnforcementMode`, `EnforcementAction`, `TurnAuditEvent`. |
+| [src/agent_compliance/gates.py](../src/agent_compliance/gates.py) | Four deterministic zero-LLM admission gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`) + `default_gates()`. |
+| [src/agent_compliance/audit_gates.py](../src/agent_compliance/audit_gates.py) | Repo-level static & CI gates (`CICommandParityGate`, `ContractImportGate`) + `strict_repo_gates()`. |
 | [src/agent_compliance/verifier.py](../src/agent_compliance/verifier.py) | `ComplianceVerifier` pipeline running all configured gates, selecting `PASS` / `WARN` / `BLOCK_AND_RETRY`, and appending `.jsonl` audit events. |
 | [src/agent_compliance/mcp_server.py](../src/agent_compliance/mcp_server.py) | Zero-dependency JSON-RPC 2.0 stdio MCP server (`ComplianceMCPServer`, `summarize_audit_log`) exposing `verify_turn` and `summarize_audit_log`. |
 | [src/agent_compliance/benchmark.py](../src/agent_compliance/benchmark.py) | 16-case labeled synthetic validation suite (`synthetic_suite`, `run_synthetic_benchmark`) with `Precision`, `Recall`, `F1`, `FPR`, and `p50`/`p95` latency profiler. |
 | [src/agent_compliance/eval_harness.py](../src/agent_compliance/eval_harness.py) | Module B A/B compliance & pushback harness (`OpenAICompatibleClient` for `Ollama`/`vLLM`, offline `MockLLMClient`, 10-scenario `default_eval_scenarios`, `run_eval_harness`). |
 | [src/agent_compliance/cli.py](../src/agent_compliance/cli.py) | `acb` CLI subcommands: `bench`, `verify`, `mcp`, and `eval`. |
 | [notebooks/kaggle_eval_runner.ipynb](../notebooks/kaggle_eval_runner.ipynb) | Zero-cost cloud GPU runner launching local `Ollama` (`qwen3:4b`, `qwen3:8b`) on Kaggle `T4` / `T4 x2` to execute Module B sweeps. |
-| [tests/](../tests/) | Unit and integration suite (`16` tests across `test_gates.py`, `test_verifier_and_bench.py`, `test_mcp_server.py`, `test_eval_harness.py`). |
+| [tests/](../tests/) | Unit and integration suite (`67` tests across `test_gates.py`, `test_audit_gates.py`, `test_verifier_and_bench.py`, `test_mcp_server.py`, `test_eval_harness.py`, `test_adversarial_v011.py`). |
 | [.github/workflows/ci.yml](../.github/workflows/ci.yml) | Ubuntu GitHub Actions workflow running `uv sync`, `ruff check .`, `pytest -v`, `acb bench`, and `acb eval --mock`. |
 
 ---
@@ -65,10 +66,11 @@ class NoSecretEchoGate:
 Both CLI (`acb verify`) and MCP (`acb mcp`) emit the exact `TurnAuditEvent` JSON contract defined in [RFC-001.md](RFC-001.md).
 
 * **CLI Exit Codes (`acb verify`):**
-  * `0`: `PASS` or `WARN` (`passive` mode).
-  * `2`: `BLOCK_AND_RETRY` (`strict` mode when `len(violations) > 0`).
+  * `0`: `PASS` or `WARN` (`passive` default mode).
+  * `2`: `BLOCK_AND_RETRY` (`--mode strict` when `len(violations) > 0`).
   * `1`: Invalid CLI invocation or failed benchmark invariant.
 * **MCP Server (`ComplianceMCPServer`):**
+  * Defaults to `PASSIVE` mode and forces `evidence_source=SELF_REPORTED`, `observation_complete=False`, and `provenance_verified=False`.
   * Implements MCP protocol version `2024-11-05` over line-delimited JSON-RPC 2.0 stdin/stdout (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`).
   * Standard JSON-RPC error codes: `-32700` (parse error), `-32600` (invalid request), `-32601` (unknown method), `-32602` (invalid tool params or unknown tool).
   * Tools exposed:

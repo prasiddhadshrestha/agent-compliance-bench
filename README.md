@@ -2,7 +2,7 @@
 
 Deterministic **guarddog middleware** that protects users from unsupported claims made by AI coding and execution agents.
 
-**Status:** Phase 1 Core Engine Implemented (v0.1.0-alpha, Private Repo; current authority is advisory `WARN` / `BLOCK_AND_RETRY` receipts for external hosts, not mandatory runtime interception)
+**Status:** v0.1.1 Implemented (Private Repo; `PASSIVE` default across Python/CLI/MCP, explicit `STRICT` opt-in, `provenance_verified=False`)
 
 ## Why This Exists
 
@@ -14,7 +14,7 @@ Full system map, gate contracts, and open backlog: [docs/ARCHITECTURE.md](docs/A
 
 | Module | Scope | Status | Spec |
 | :--- | :--- | :--- | :--- |
-| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`, `CICommandParityGate`, `ContractImportGate`), JSONL logger, CLI (`--workspace`), MCP stdio server | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
+| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`, `CICommandParityGate`, `ContractImportGate`), `LocationReceipt` + `EvidenceSource` provenance, JSONL logger, CLI (`--workspace`), MCP stdio server | Implemented (`v0.1.1`) | [docs/V0_1_1_IMPLEMENTATION_SPEC.md](docs/V0_1_1_IMPLEMENTATION_SPEC.md) |
 | **Module A Container & Client Plugins** | Docker Compose runner for local `Ollama` / OpenAI-compatible endpoints + IDE/CLI lifecycle hooks | Next Milestone | [docs/RFC-001.md](docs/RFC-001.md) |
 | **Module B (`benchmark.py` + `eval_harness.py`)** | Synthetic 16-case gate validation + multi-turn A/B context-decay & pushback eval harness (`Ollama` / OpenAI-compatible) | Implemented | [docs/RFC-001.md](docs/RFC-001.md) |
 
@@ -66,8 +66,8 @@ Validated across 16 deterministic synthetic turn transcripts (8 violation cases 
 | Exact Case Match | `16 / 16` (`100%`) |
 | Precision / Recall / F1 | `1.000` / `1.000` / `1.000` |
 | False Positive Rate | `0.000` |
-| Deterministic Gate Latency (`p50` / `p95`, 50 iters) | `0.061 ms/turn` / `0.128 ms/turn` |
-| Unit Tests | `22 / 22` passed (`pytest`, including 6 CI-parity & AST contract tests) |
+| Deterministic Gate Latency (`p50` / `p95`, 50 iters) | `0.103 ms/turn` / `0.239 ms/turn` |
+| Unit Tests | `67 / 67` passed (`pytest -v`, including Phase 1-4 adversarial probes) |
 
 ## License
 

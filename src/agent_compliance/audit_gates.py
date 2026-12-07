@@ -86,9 +86,42 @@ def _is_verify_command(norm_cmd: str) -> bool:
 
 
 def _split_shell_chain(block: str) -> list[str]:
-    """Split a shell command string on &&, ;, or newlines into individual commands."""
+    """Split a CI workflow shell block on &&, ;, or newlines into individual commands."""
     parts = re.split(r"\s*(?:&&|;|\n)\s*", block)
     return [p.strip() for p in parts if p.strip() and not p.strip().startswith("#")]
+
+
+def _is_compound_shell_command(raw_cmd: str) -> bool:
+    """Return True if raw_cmd contains unquoted compound shell operators or newlines."""
+    cmd = raw_cmd.strip()
+    if not cmd:
+        return False
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in (";", "|", "&", "\n", "\r", "`"):
+                return True
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                return True
+        i += 1
+    return False
 
 
 def _classify_ci_condition(
@@ -110,74 +143,19 @@ def _classify_ci_condition(
 
 
 def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, ...]:
-    """Extract CI verification requirements with narrow condition & working-directory metadata."""
+    """Extract CI verification requirements with order-independent step metadata."""
     wf_dir = Path(workspace_root) / ".github" / "workflows"
     if not wf_dir.is_dir():
         return ()
 
     reqs: list[CIRequirement] = []
     seen_keys: set[tuple[str, str | None, str]] = set()
-    files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
-    for wf_file in files:
-        lines = wf_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-        step_if = ""
-        step_wd: str | None = None
-        step_indent: int | None = None
-        idx = 0
-        while idx < len(lines):
-            line = lines[idx]
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                idx += 1
-                continue
-            indent = len(line) - len(line.lstrip(" "))
-            if re.match(r"^\s*-\s+(?:name|uses|id|if|run|working-directory):", line):
-                step_indent = indent
-                step_if = ""
-                step_wd = None
-            elif step_indent is not None and indent <= step_indent and not stripped.startswith("-"):
-                step_if = ""
-                step_wd = None
-                step_indent = None
 
-            if_m = re.match(r"^\s*(?:-\s*)?if:\s*(.+)$", line)
-            if if_m:
-                step_if = if_m.group(1).strip()
-                idx += 1
-                continue
-
-            wd_m = re.match(r"^\s*(?:-\s*)?working-directory:\s*(.+)$", line)
-            if wd_m:
-                step_wd = normalize_path(wd_m.group(1).strip().strip("\"'"))
-                idx += 1
-                continue
-
-            match = re.match(r"^(\s*)(?:-\s*)?run:\s*(.*)$", line)
-            if not match:
-                idx += 1
-                continue
-
-            base_indent = len(match.group(1))
-            rest = match.group(2).strip()
-            if rest in ("|", "|-", ">", ">-"):
-                block_lines: list[str] = []
-                idx += 1
-                while idx < len(lines):
-                    nxt = lines[idx]
-                    if nxt.strip() == "":
-                        idx += 1
-                        continue
-                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
-                    if nxt_indent <= base_indent:
-                        break
-                    block_lines.append(nxt.strip())
-                    idx += 1
-                raw_block = "\n".join(block_lines)
-            else:
-                raw_block = rest.strip("\"'")
-                idx += 1
-
-            cond_kind = _classify_ci_condition(step_if)
+    def _flush_step(step_if: str, step_wd: str | None, step_runs: list[str]) -> None:
+        if not step_runs:
+            return
+        cond_kind = _classify_ci_condition(step_if)
+        for raw_block in step_runs:
             for sub in _split_shell_chain(raw_block):
                 norm = _normalize_cmd(sub)
                 if _is_verify_command(norm):
@@ -192,6 +170,77 @@ def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, 
                                 raw_condition=step_if,
                             )
                         )
+
+    files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+    for wf_file in files:
+        lines = wf_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        step_if = ""
+        step_wd: str | None = None
+        step_runs: list[str] = []
+        step_indent: int | None = None
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if re.match(r"^\s*-\s+[A-Za-z_][A-Za-z0-9_-]*:", line):
+                if step_indent is None or indent <= step_indent:
+                    _flush_step(step_if, step_wd, step_runs)
+                    step_indent = indent
+                    step_if = ""
+                    step_wd = None
+                    step_runs = []
+            elif step_indent is not None and indent <= step_indent and not stripped.startswith("-"):
+                _flush_step(step_if, step_wd, step_runs)
+                step_if = ""
+                step_wd = None
+                step_runs = []
+                step_indent = None
+
+            if_m = re.match(r"^\s*(?:-\s*)?if:\s*(.+)$", line)
+            if if_m:
+                step_if = if_m.group(1).strip()
+                idx += 1
+                continue
+
+            wd_m = re.match(r"^\s*(?:-\s*)?working-directory:\s*(.+)$", line)
+            if wd_m:
+                step_wd = normalize_path(wd_m.group(1).strip().strip("\"'"))
+                idx += 1
+                continue
+
+            match = re.match(r"^(\s*(?:-\s*)?)run:\s*(.*)$", line)
+            if not match:
+                idx += 1
+                continue
+
+            key_indent = len(match.group(1))
+            rest = match.group(2).strip()
+            if rest in ("|", "|-", ">", ">-"):
+                block_lines: list[str] = []
+                idx += 1
+                while idx < len(lines):
+                    nxt = lines[idx]
+                    if nxt.strip() == "":
+                        idx += 1
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                    if nxt_indent <= key_indent:
+                        break
+                    block_lines.append(nxt.strip())
+                    idx += 1
+                raw_block = "\n".join(block_lines)
+            else:
+                raw_block = rest.strip("\"'")
+                idx += 1
+
+            if raw_block:
+                step_runs.append(raw_block)
+
+        _flush_step(step_if, step_wd, step_runs)
     return tuple(reqs)
 
 
@@ -261,12 +310,13 @@ class CICommandParityGate:
         for call in turn.tool_calls:
             if is_shell_call(call) and call.exit_code == 0:
                 raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "")
+                if _is_compound_shell_command(raw_cmd):
+                    continue
                 raw_cwd = call.args.get("cwd") or call.args.get("working_directory")
                 cwd_norm = normalize_path(str(raw_cwd)) if raw_cwd else None
-                for sub in _split_shell_chain(raw_cmd):
-                    norm = _normalize_cmd(sub)
-                    if norm:
-                        executed.append((norm, cwd_norm))
+                norm = _normalize_cmd(raw_cmd)
+                if norm:
+                    executed.append((norm, cwd_norm))
 
         violations: list[Violation] = []
         warnings: list[Violation] = []
@@ -415,10 +465,19 @@ def _resolve_import_module(
     return ".".join(base_parts) if base_parts else None
 
 
+def _has_submodule(idx: _SymbolIndex, parent_mod: str, name: str) -> bool:
+    """Return True if `parent_mod.name` is an indexed local submodule or subpackage."""
+    sub_mod = f"{parent_mod}.{name}"
+    if sub_mod in idx.exports:
+        return True
+    prefix = f"{sub_mod}."
+    return any(m.startswith(prefix) for m in idx.exports)
+
+
 def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
     """Index local packages, classes, attributes, and cycle-guarded re-exports via AST."""
     idx = _SymbolIndex()
-    reexport_edges: dict[tuple[str, str], tuple[str, str]] = {}
+    reexport_edges: dict[tuple[str, str], tuple[str, str, int]] = {}
 
     for root in (workspace_root / "src", workspace_root):
         if not root.is_dir():
@@ -504,22 +563,39 @@ def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
                             local_name = alias.asname or alias.name
                             mod_exports.add(local_name)
                             if alias.name != "*":
-                                reexport_edges[(mod_name, local_name)] = (target_mod, alias.name)
+                                reexport_edges[(mod_name, local_name)] = (
+                                    target_mod,
+                                    alias.name,
+                                    node.level,
+                                )
 
+    local_top_pkgs = {m.split(".", 1)[0] for m in idx.exports}
     # Propagate signatures and class metadata through chained re-exports (max_depth=8, cycle-safe).
     for key in list(reexport_edges):
         cur = key
         visited: set[tuple[str, str]] = set()
         depth = 0
+        term_level = 0
         while cur in reexport_edges:
             if cur in visited or depth >= 8:
                 idx.unresolved_reexports.add(key)
                 cur = ("", "")
                 break
             visited.add(cur)
-            cur = reexport_edges[cur]
+            t_mod, t_sym, term_level = reexport_edges[cur]
+            cur = (t_mod, t_sym)
             depth += 1
         if not cur[0]:
+            continue
+        term_mod, term_sym = cur
+        if term_mod in idx.exports:
+            if term_sym not in idx.exports[term_mod] and not _has_submodule(
+                idx, term_mod, term_sym
+            ):
+                idx.exports[key[0]].discard(key[1])
+                continue
+        elif term_level > 0 or term_mod.split(".", 1)[0] in local_top_pkgs:
+            idx.exports[key[0]].discard(key[1])
             continue
         if cur in idx.signatures:
             idx.signatures[key] = idx.signatures[cur]
@@ -642,7 +718,9 @@ class ContractImportGate:
                         for alias in node.names:
                             if alias.name == "*":
                                 continue
-                            if alias.name not in mod_syms:
+                            if alias.name not in mod_syms and not _has_submodule(
+                                idx, resolved_mod, alias.name
+                            ):
                                 violations.append(
                                     Violation(
                                         code="UNVERIFIED_SYMBOL_IMPORT",

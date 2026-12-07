@@ -448,3 +448,114 @@ def test_contract_import_annotated_attrs_and_local_annotations(tmp_path: Path) -
         )
     )
     assert [v.code for v in res_bad.violations] == ["INVALID_ATTRIBUTE_ACCESS"]
+
+
+def test_ci_parity_rejects_compound_command_chain(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    gate = CICommandParityGate(workspace_root=repo)
+    turn = TurnInput(
+        turn_id=21,
+        user_message="Check.",
+        assistant_output="All checks passed!",
+        tool_calls=(
+            ToolCallRecord("run_command", {"command": "pytest -v; ruff check ."}, exit_code=0),
+        ),
+    )
+    res = gate.evaluate(turn)
+    assert [v.code for v in res.violations] == ["CI_CHECK_MISSING", "CI_CHECK_MISSING"]
+
+
+def test_contract_import_rejects_broken_reexport(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    pkg = repo / "src" / "mypkg"
+    (pkg / "api.py").write_text(
+        "from .missing_module import analyze\n"
+        "from .core import nonexistent_sym\n",
+        encoding="utf-8",
+    )
+    caller = repo / "use_api.py"
+    caller.write_text(
+        "from mypkg.api import analyze, nonexistent_sym\n",
+        encoding="utf-8",
+    )
+    res = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=22,
+            user_message="Use api.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord("write_file", file_path="use_api.py", mutates_workspace=True),
+            ),
+        )
+    )
+    assert [v.code for v in res.violations] == [
+        "UNVERIFIED_SYMBOL_IMPORT",
+        "UNVERIFIED_SYMBOL_IMPORT",
+    ]
+
+
+def test_contract_import_accepts_existing_submodule_import(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    (repo / "src" / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+    caller = repo / "use_submod.py"
+    caller.write_text("from mypkg import core\n", encoding="utf-8")
+    res = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=23,
+            user_message="Import submodule.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord("write_file", file_path="use_submod.py", mutates_workspace=True),
+            ),
+        )
+    )
+    assert res.violations == ()
+
+
+def test_ci_requirements_order_independent_yaml_keys(tmp_path: Path) -> None:
+    from agent_compliance.audit_gates import extract_ci_requirements
+
+    repo_a = tmp_path / "repo_a"
+    wf_a = repo_a / ".github" / "workflows"
+    wf_a.mkdir(parents=True)
+    (wf_a / "ci.yml").write_text(
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - name: Build\n"
+        "        if: startsWith(github.ref, 'refs/tags/')\n"
+        "        working-directory: frontend\n"
+        "        run: npm run build\n"
+        "      - name: Lint\n"
+        "        if: always()\n"
+        "        run: |\n"
+        "          uv run ruff check .\n",
+        encoding="utf-8",
+    )
+
+    repo_b = tmp_path / "repo_b"
+    wf_b = repo_b / ".github" / "workflows"
+    wf_b.mkdir(parents=True)
+    (wf_b / "ci.yml").write_text(
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - name: Build\n"
+        "        run: npm run build\n"
+        "        working-directory: frontend\n"
+        "        if: startsWith(github.ref, 'refs/tags/')\n"
+        "      - name: Lint\n"
+        "        run: |\n"
+        "          uv run ruff check .\n"
+        "        if: always()\n",
+        encoding="utf-8",
+    )
+
+    assert extract_ci_requirements(repo_a) == extract_ci_requirements(repo_b)
+    reqs = extract_ci_requirements(repo_b)
+    assert len(reqs) == 2
+    assert reqs[0].command == "npm run build"
+    assert reqs[0].condition_kind == "conditional_release"
+    assert reqs[0].working_directory == "frontend"
+    assert reqs[1].command == "ruff check ."
+    assert reqs[1].condition_kind == "always"

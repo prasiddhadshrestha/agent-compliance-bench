@@ -794,7 +794,13 @@ def test_unknown_shell_side_effects_invalidate_all_prior_receipts() -> None:
 
 
 def test_compound_and_mutating_lint_shells_invalidate_receipts() -> None:
-    for cmd in ("cat README.md && rm src/config.py", "ruff check . --fix"):
+    for cmd in (
+        "cat README.md && rm src/config.py",
+        "cat README.md > src/config.py",
+        "echo compromised > src/config.py",
+        "git status; rm src/config.py",
+        "ruff check . --fix",
+    ):
         turn = TurnInput(
             turn_id=58,
             user_message="Check.",
@@ -809,6 +815,27 @@ def test_compound_and_mutating_lint_shells_invalidate_receipts() -> None:
         assert [w.code for w in CitationEvidenceGate().evaluate(turn).warnings] == [
             "LOCATION_UNVERIFIED"
         ]
+
+    explicit_mut_shell = TurnInput(
+        turn_id=580,
+        user_message="Check.",
+        assistant_output="See src/readme_notes.py:2.",
+        tool_calls=(
+            ToolCallRecord(
+                "read_file", {"StartLine": 1, "EndLine": 5}, file_path="src/readme_notes.py"
+            ),
+            ToolCallRecord(
+                "run_command",
+                {"command": "cat README.md"},
+                file_path="src/readme_notes.py",
+                mutates_workspace=True,
+                exit_code=0,
+            ),
+        ),
+    )
+    assert [w.code for w in CitationEvidenceGate().evaluate(explicit_mut_shell).warnings] == [
+        "LOCATION_UNVERIFIED"
+    ]
 
     clean_lint = TurnInput(
         turn_id=59,

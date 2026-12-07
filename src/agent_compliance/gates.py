@@ -188,11 +188,13 @@ _MUTATING_LINT_FLAGS = frozenset({"--fix", "--fix-only", "--unsafe-fixes", "-w",
 
 
 def _is_known_read_only_shell(call: ToolCallRecord) -> bool:
+    if is_mutating_call(call):
+        return False
     raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
     if not raw_cmd:
         return False
-    toks, _ = _tokenize_and_unwrap(raw_cmd)
-    if not toks:
+    toks, parse_err = _tokenize_and_unwrap(raw_cmd)
+    if not toks or parse_err:
         return False
     head = toks[0].lower()
     if head in _READ_ONLY_SHELL:
@@ -282,7 +284,7 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                         call_id=call.call_id,
                     )
                 )
-        elif is_mutating_call(call) and not is_shell_call(call):
+        elif is_mutating_call(call):
             mut_path = normalize_path(call.file_path or "")
             updated: list[LocationReceipt] = []
             for rec in receipts:

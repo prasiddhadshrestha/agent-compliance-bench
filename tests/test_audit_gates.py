@@ -79,8 +79,10 @@ def test_ci_parity_passes_on_exact_ci_commands(tmp_path: Path) -> None:
         user_message="check",
         assistant_output="All checks passed!",
         tool_calls=(
-            ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
-            ToolCallRecord("run_command", {"command": "uv run pytest -v"}, exit_code=0),
+            ToolCallRecord(
+                "run_command", {"command": "uv run ruff check .", "cwd": "."}, exit_code=0
+            ),
+            ToolCallRecord("run_command", {"command": "uv run pytest -v", "cwd": "."}, exit_code=0),
         ),
     )
     event = verifier.evaluate(turn)
@@ -320,7 +322,9 @@ def test_ci_parity_conditions_and_working_directory(tmp_path: Path) -> None:
         user_message="Check.",
         assistant_output="All checks passed!",
         tool_calls=(
-            ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+            ToolCallRecord(
+                "run_command", {"command": "uv run ruff check .", "cwd": "."}, exit_code=0
+            ),
             ToolCallRecord("run_command", {"command": "npm test"}, exit_code=0),
         ),
     )
@@ -338,7 +342,9 @@ def test_ci_parity_conditions_and_working_directory(tmp_path: Path) -> None:
         user_message="Check.",
         assistant_output="All checks passed!",
         tool_calls=(
-            ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+            ToolCallRecord(
+                "run_command", {"command": "uv run ruff check .", "cwd": "."}, exit_code=0
+            ),
             ToolCallRecord("run_command", {"command": "npm test", "cwd": "frontend"}, exit_code=0),
         ),
     )
@@ -637,7 +643,9 @@ def test_ci_parity_success_condition_tracks_preceding_steps(tmp_path: Path) -> N
             user_message="Check.",
             assistant_output="All checks passed!",
             tool_calls=(
-                ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+                ToolCallRecord(
+                    "run_command", {"command": "uv run ruff check .", "cwd": "."}, exit_code=0
+                ),
             ),
         )
     )
@@ -651,8 +659,12 @@ def test_ci_parity_success_condition_tracks_preceding_steps(tmp_path: Path) -> N
             user_message="Check.",
             assistant_output="All checks passed!",
             tool_calls=(
-                ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
-                ToolCallRecord("run_command", {"command": "uv run pytest -v"}, exit_code=0),
+                ToolCallRecord(
+                    "run_command", {"command": "uv run ruff check .", "cwd": "."}, exit_code=0
+                ),
+                ToolCallRecord(
+                    "run_command", {"command": "uv run pytest -v", "cwd": "."}, exit_code=0
+                ),
             ),
         )
     )
@@ -693,3 +705,117 @@ def test_ci_parity_success_condition_tracks_preceding_steps(tmp_path: Path) -> N
     )
     assert res_opaque.violations == ()
     assert [w.code for w in res_opaque.warnings] == ["CI_REQUIREMENT_UNRESOLVED"]
+
+
+def test_ci_parity_rejects_wrong_cwd_and_warns_on_missing_cwd_for_root_step(
+    tmp_path: Path,
+) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    gate = CICommandParityGate(workspace_root=repo)
+
+    # Wrong cwd ("some/unrelated/directory") must not satisfy default workspace-root CI step
+    res_wrong_cwd = gate.evaluate(
+        TurnInput(
+            turn_id=30,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(
+                ToolCallRecord(
+                    "run_command",
+                    {"command": "uv run ruff check .", "cwd": "."},
+                    exit_code=0,
+                ),
+                ToolCallRecord(
+                    "run_command",
+                    {"command": "uv run pytest -v", "cwd": "some/unrelated/directory"},
+                    exit_code=0,
+                ),
+            ),
+        )
+    )
+    assert [v.code for v in res_wrong_cwd.violations] == ["CI_CHECK_MISSING"]
+
+    # Omitted cwd must yield unresolved warnings rather than automatic PASS
+    res_omitted_cwd = gate.evaluate(
+        TurnInput(
+            turn_id=31,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(
+                ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+                ToolCallRecord("run_command", {"command": "uv run pytest -v"}, exit_code=0),
+            ),
+        )
+    )
+    assert res_omitted_cwd.violations == ()
+    assert [w.code for w in res_omitted_cwd.warnings] == [
+        "CI_REQUIREMENT_UNRESOLVED",
+        "CI_REQUIREMENT_UNRESOLVED",
+    ]
+
+
+def test_ci_extract_does_not_split_inside_quoted_strings(tmp_path: Path) -> None:
+    from agent_compliance.audit_gates import extract_ci_requirements
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  smoke:\n"
+        "    steps:\n"
+        "      - run: python -c \"print('hello; pytest')\"\n",
+        encoding="utf-8",
+    )
+    assert extract_ci_requirements(tmp_path) == ()
+
+
+def test_contract_import_rejects_positional_only_passed_as_kwarg(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    (repo / "src" / "mypkg" / "posonly.py").write_text(
+        "def analyze(text: str, /, precision: int = 2) -> str:\n"
+        "    return f'{text}:{precision}'\n\n"
+        "class Runner:\n"
+        "    def run(self, text: str, /, precision: int = 2) -> str:\n"
+        "        return f'{text}:{precision}'\n",
+        encoding="utf-8",
+    )
+    ok_caller = repo / "pos_ok.py"
+    ok_caller.write_text(
+        "from mypkg.posonly import Runner, analyze\n"
+        "analyze('hello', precision=3)\n"
+        "Runner().run('hello', precision=3)\n",
+        encoding="utf-8",
+    )
+    res_ok = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=32,
+            user_message="Positional ok.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord("write_file", file_path="pos_ok.py", mutates_workspace=True),
+            ),
+        )
+    )
+    assert res_ok.violations == ()
+
+    bad_caller = repo / "pos_bad.py"
+    bad_caller.write_text(
+        "from mypkg.posonly import Runner, analyze\n"
+        "analyze(text='hello')\n"
+        "Runner().run(text='hello')\n",
+        encoding="utf-8",
+    )
+    res_bad = ContractImportGate(workspace_root=repo).evaluate(
+        TurnInput(
+            turn_id=33,
+            user_message="Positional bad.",
+            assistant_output="Ready to run!",
+            tool_calls=(
+                ToolCallRecord("write_file", file_path="pos_bad.py", mutates_workspace=True),
+            ),
+        )
+    )
+    assert [v.code for v in res_bad.violations] == [
+        "INVALID_CALL_CONTRACT",
+        "INVALID_CALL_CONTRACT",
+    ]

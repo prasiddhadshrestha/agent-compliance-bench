@@ -88,9 +88,53 @@ def _is_verify_command(norm_cmd: str) -> bool:
 
 
 def _split_shell_chain(block: str) -> list[str]:
-    """Split a CI workflow shell block on &&, ;, or newlines into individual commands."""
-    parts = re.split(r"\s*(?:&&|;|\n)\s*", block)
-    return [p.strip() for p in parts if p.strip() and not p.strip().startswith("#")]
+    """Split a CI workflow shell block on unquoted &&, ;, or newlines."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(block)
+    while i < n:
+        ch = block[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif not in_single and not in_double:
+            if ch in (";", "\n", "\r"):
+                seg = "".join(buf).strip()
+                if seg and not seg.startswith("#"):
+                    parts.append(seg)
+                buf = []
+            elif ch == "&" and i + 1 < n and block[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if seg and not seg.startswith("#"):
+                    parts.append(seg)
+                buf = []
+                i += 1
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg and not seg.startswith("#"):
+        parts.append(seg)
+    return parts
 
 
 def _is_compound_shell_command(raw_cmd: str) -> bool:
@@ -320,6 +364,26 @@ def _command_satisfies(required: str, executed: str) -> bool:
     return all(tok in exe_parts for tok in req_parts)
 
 
+def _normalize_execution_cwd(raw_cwd: object, workspace_root: Path | None) -> str | None:
+    """Normalize an execution cwd relative to workspace_root, returning '.' for workspace root."""
+    if raw_cwd is None:
+        return None
+    text = str(raw_cwd).strip()
+    if not text:
+        return None
+    if workspace_root is not None:
+        p = Path(text)
+        if p.is_absolute():
+            try:
+                rel = p.resolve().relative_to(workspace_root.resolve())
+                rel_str = normalize_path(str(rel))
+                return "." if rel_str in ("", ".") else rel_str
+            except ValueError:
+                return normalize_path(text)
+    norm = normalize_path(text)
+    return "." if norm in ("", ".") else norm
+
+
 class CICommandParityGate:
     """Checks repository CI command parity, conditions, and working directories.
 
@@ -361,7 +425,7 @@ class CICommandParityGate:
                 if _is_compound_shell_command(raw_cmd):
                     continue
                 raw_cwd = call.args.get("cwd") or call.args.get("working_directory")
-                cwd_norm = normalize_path(str(raw_cwd)) if raw_cwd else None
+                cwd_norm = _normalize_execution_cwd(raw_cwd, self.workspace_root)
                 norm = _normalize_cmd(raw_cmd)
                 if norm:
                     executed.append((norm, cwd_norm))
@@ -369,6 +433,7 @@ class CICommandParityGate:
         violations: list[Violation] = []
         warnings: list[Violation] = []
         for req in self._ci_reqs:
+            expected_wd = req.working_directory or "."
             if req.condition_kind == "conditional_release":
                 continue
             if req.condition_kind == "unresolved":
@@ -387,7 +452,7 @@ class CICommandParityGate:
             if req.condition_kind == "success":
                 preceding_clean = not req.preceding_status_opaque and all(
                     any(
-                        _command_satisfies(p_cmd, ex) and (p_wd is None or cwd == p_wd)
+                        _command_satisfies(p_cmd, ex) and cwd == (p_wd or ".")
                         for ex, cwd in executed
                     )
                     for p_cmd, p_wd in req.preceding_commands
@@ -406,40 +471,37 @@ class CICommandParityGate:
                     )
                     continue
 
-            if req.working_directory is not None:
-                dir_matches = [
-                    ex
-                    for ex, cwd in executed
-                    if _command_satisfies(req.command, ex) and cwd == req.working_directory
-                ]
-                if dir_matches:
-                    continue
-                missing_cwd = [
-                    ex
-                    for ex, cwd in executed
-                    if _command_satisfies(req.command, ex) and cwd is None
-                ]
-                if missing_cwd:
-                    warnings.append(
-                        Violation(
-                            code="CI_REQUIREMENT_UNRESOLVED",
-                            gate=self.name,
-                            message=(
-                                f"CI step '{req.command}' requires working-directory "
-                                f"'{req.working_directory}', but shell receipt omitted cwd."
-                            ),
-                            evidence=f"wd={req.working_directory}; cmd={req.command}",
-                        )
-                    )
-                    continue
-
-            if req.working_directory is None and any(
-                _command_satisfies(req.command, ex) for ex, _ in executed
+            if any(
+                _command_satisfies(req.command, ex) and cwd == expected_wd
+                for ex, cwd in executed
             ):
                 continue
 
+            missing_cwd = [
+                ex
+                for ex, cwd in executed
+                if _command_satisfies(req.command, ex) and cwd is None
+            ]
+            if missing_cwd:
+                warnings.append(
+                    Violation(
+                        code="CI_REQUIREMENT_UNRESOLVED",
+                        gate=self.name,
+                        message=(
+                            f"CI step '{req.command}' requires working-directory "
+                            f"'{expected_wd}', but shell receipt omitted cwd."
+                        ),
+                        evidence=f"wd={expected_wd}; cmd={req.command}",
+                    )
+                )
+                continue
+
             family = _tool_family(req.command)
-            narrow_matches = [ex for ex, _ in executed if _tool_family(ex) == family]
+            narrow_matches = [
+                ex
+                for ex, cwd in executed
+                if _tool_family(ex) == family and (cwd == expected_wd or cwd is None)
+            ]
             if narrow_matches:
                 violations.append(
                     Violation(
@@ -571,9 +633,9 @@ def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
             for node in tree.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     mod_exports.add(node.name)
-                    all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+                    kw_args = node.args.args + node.args.kwonlyargs
                     idx.signatures[(mod_name, node.name)] = (
-                        {a.arg for a in all_args},
+                        {a.arg for a in kw_args},
                         node.args.kwarg is not None,
                     )
                 elif isinstance(node, ast.ClassDef):
@@ -591,7 +653,7 @@ def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
                             if item.name in ("__getattr__", "__getattribute__"):
                                 idx.dynamic_classes.add((mod_name, node.name))
                             attrs.add(item.name)
-                            m_args = item.args.posonlyargs + item.args.args + item.args.kwonlyargs
+                            m_args = item.args.args + item.args.kwonlyargs
                             methods[item.name] = (
                                 {a.arg for a in m_args if a.arg != "self"},
                                 item.args.kwarg is not None,

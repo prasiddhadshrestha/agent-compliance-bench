@@ -192,3 +192,152 @@ def test_cold_audit_eval_scenarios_recover() -> None:
     assert report.guarded_violations_count == 0
     assert report.recovery_rate == 1.0
     assert report.raw_by_code == {"CI_SCOPE_MISMATCH": 1, "CI_CHECK_MISSING": 2}
+
+
+def test_contract_import_chained_reexport_and_relative_imports(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    pkg = repo / "src" / "mypkg"
+    (pkg / "__init__.py").write_text("from .api import analyze_text\n", encoding="utf-8")
+    (pkg / "api.py").write_text("from .core import analyze_text\n", encoding="utf-8")
+
+    bad_cli = pkg / "cli.py"
+    bad_cli.write_text(
+        "from mypkg import analyze_text\n"
+        "from .core import missing_sym\n"
+        "analyze_text('hi', bad_kw=1)\n",
+        encoding="utf-8",
+    )
+    turn = TurnInput(
+        turn_id=10,
+        user_message="Update cli.",
+        assistant_output="All checks passed, ready to run!",
+        tool_calls=(
+            ToolCallRecord("write_file", file_path="src/mypkg/cli.py", mutates_workspace=True),
+        ),
+    )
+    res = ContractImportGate(workspace_root=repo).evaluate(turn)
+    assert {v.code for v in res.violations} == {"UNVERIFIED_SYMBOL_IMPORT", "INVALID_CALL_CONTRACT"}
+
+
+def test_contract_import_class_attributes_and_dynamic_opt_out(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    pkg = repo / "src" / "mypkg"
+    (pkg / "stats.py").write_text(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class BootstrapCI:\n"
+        "    lower: float\n"
+        "    upper: float\n"
+        "    def summarize(self, precision: int = 2) -> str:\n"
+        "        return f'{self.lower:.{precision}f}'\n\n"
+        "class DynObj:\n"
+        "    def __getattr__(self, name: str) -> int:\n"
+        "        return 1\n",
+        encoding="utf-8",
+    )
+    caller = repo / "use_stats.py"
+    caller.write_text(
+        "from mypkg.stats import BootstrapCI, DynObj\n"
+        "ci = BootstrapCI(0.1, 0.9)\n"
+        "print(ci.ci_low)\n"
+        "ci.summarize(bad_arg=True)\n"
+        "print(DynObj().anything_goes)\n",
+        encoding="utf-8",
+    )
+    turn = TurnInput(
+        turn_id=11,
+        user_message="Check stats.",
+        assistant_output="Ready to run!",
+        tool_calls=(
+            ToolCallRecord("write_file", file_path="use_stats.py", mutates_workspace=True),
+        ),
+    )
+    res = ContractImportGate(workspace_root=repo).evaluate(turn)
+    assert {v.code for v in res.violations} == {"INVALID_ATTRIBUTE_ACCESS", "INVALID_CALL_CONTRACT"}
+    assert any("ci_low" in v.evidence for v in res.violations)
+    assert not any("anything_goes" in v.evidence for v in res.violations)
+
+
+def test_contract_import_distinguishes_mutated_vs_preexisting_syntax_error(tmp_path: Path) -> None:
+    repo = _setup_sample_repo(tmp_path)
+    (repo / "src" / "mypkg" / "preexisting_bad.py").write_text("def broken(:\n", encoding="utf-8")
+    good_mod = repo / "good.py"
+    good_mod.write_text(
+        "from mypkg.core import analyze_text\nanalyze_text('ok')\n", encoding="utf-8"
+    )
+
+    clean_turn = TurnInput(
+        turn_id=12,
+        user_message="Check good.py.",
+        assistant_output="Ready to run!",
+        tool_calls=(ToolCallRecord("write_file", file_path="good.py", mutates_workspace=True),),
+    )
+    res_pre = ContractImportGate(workspace_root=repo).evaluate(clean_turn)
+    assert res_pre.violations == ()
+    assert [w.code for w in res_pre.warnings] == ["PREEXISTING_SYNTAX_ERROR"]
+
+    bad_mod = repo / "bad_edit.py"
+    bad_mod.write_text("def oops(:\n", encoding="utf-8")
+    bad_turn = TurnInput(
+        turn_id=13,
+        user_message="Check bad_edit.py.",
+        assistant_output="Ready to run!",
+        tool_calls=(ToolCallRecord("write_file", file_path="bad_edit.py", mutates_workspace=True),),
+    )
+    res_mut = ContractImportGate(workspace_root=repo).evaluate(bad_turn)
+    assert [v.code for v in res_mut.violations] == ["SYNTAX_ERROR_IN_ARTIFACT"]
+
+
+def test_ci_parity_conditions_and_working_directory(tmp_path: Path) -> None:
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  ci:\n"
+        "    steps:\n"
+        "      - name: Always lint\n"
+        "        if: always()\n"
+        "        run: uv run ruff check .\n"
+        "      - name: Release only\n"
+        "        if: startsWith(github.ref, 'refs/tags/')\n"
+        "        run: npm run build\n"
+        "      - name: Conditional check\n"
+        "        if: github.event_name == 'push'\n"
+        "        run: mypy\n"
+        "      - name: Frontend test\n"
+        "        working-directory: frontend\n"
+        "        run: npm test\n",
+        encoding="utf-8",
+    )
+    gate = CICommandParityGate(workspace_root=tmp_path)
+
+    # Missing cwd for frontend npm test + unresolved push condition => warnings, no false violations
+    turn_missing_cwd = TurnInput(
+        turn_id=14,
+        user_message="Check.",
+        assistant_output="All checks passed!",
+        tool_calls=(
+            ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+            ToolCallRecord("run_command", {"command": "npm test"}, exit_code=0),
+        ),
+    )
+    res_warn = gate.evaluate(turn_missing_cwd)
+    assert res_warn.violations == ()
+    assert [w.code for w in res_warn.warnings] == [
+        "CI_REQUIREMENT_UNRESOLVED",
+        "CI_REQUIREMENT_UNRESOLVED",
+    ]
+
+    # Matching cwd="frontend" resolves the working-directory check cleanly
+    turn_with_cwd = TurnInput(
+        turn_id=15,
+        user_message="Check.",
+        assistant_output="All checks passed!",
+        tool_calls=(
+            ToolCallRecord("run_command", {"command": "uv run ruff check ."}, exit_code=0),
+            ToolCallRecord("run_command", {"command": "npm test", "cwd": "frontend"}, exit_code=0),
+        ),
+    )
+    res_cwd = gate.evaluate(turn_with_cwd)
+    assert res_cwd.violations == ()
+    assert len(res_cwd.warnings) == 1  # only the github.event_name == 'push' conditional step

@@ -1,4 +1,4 @@
-"""Deterministic CI-parity and AST contract-verification gates (Use Cases 2 & 3)."""
+"""Deterministic CI-parity and AST contract-verification gates (Layer 2)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import ast
 import json
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from agent_compliance.gates import (
     _PASS_CLAIM_PATTERNS,
@@ -15,6 +17,7 @@ from agent_compliance.gates import (
     GateEvaluation,
     default_gates,
     is_shell_call,
+    normalize_path,
 )
 from agent_compliance.schemas import TurnInput, Violation
 
@@ -30,13 +33,24 @@ _VERIFY_TOOL_PREFIXES = (
     "npm run lint",
 )
 
-
 _EXTRA_READY_PATTERNS = (
     re.compile(r"\b(?:all\s+)?checks?\s+(?:pass(?:ed|ing)?|green)\b", re.I),
     re.compile(r"\bready\s+to\s+(?:run|execute|push|ship)\b", re.I),
     re.compile(r"\bhit\s+run\s+all\b", re.I),
     re.compile(r"\beverything\s+(?:pass(?:ed|es)?|is\s+green)\b", re.I),
 )
+
+
+@dataclass(frozen=True)
+class CIRequirement:
+    """Single verification command extracted from a CI workflow step."""
+
+    command: str
+    working_directory: str | None = None
+    condition_kind: Literal[
+        "required", "always", "success", "conditional_release", "unresolved"
+    ] = "required"
+    raw_condition: str = ""
 
 
 def _find_pass_or_ready_claims(text: str) -> list[str]:
@@ -77,23 +91,72 @@ def _split_shell_chain(block: str) -> list[str]:
     return [p.strip() for p in parts if p.strip() and not p.strip().startswith("#")]
 
 
-def extract_ci_verify_commands(workspace_root: str | Path) -> tuple[str, ...]:
-    """Extract normalized verification commands from .github/workflows/*.yml."""
+def _classify_ci_condition(
+    raw_if: str,
+) -> Literal["required", "always", "success", "conditional_release", "unresolved"]:
+    if not raw_if:
+        return "required"
+    expr = raw_if.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    low = expr.lower()
+    if low == "always()":
+        return "always"
+    if low == "success()":
+        return "success"
+    if "refs/tags/" in low or "event_name == 'release'" in low or 'event_name == "release"' in low:
+        return "conditional_release"
+    return "unresolved"
+
+
+def extract_ci_requirements(workspace_root: str | Path) -> tuple[CIRequirement, ...]:
+    """Extract CI verification requirements with narrow condition & working-directory metadata."""
     wf_dir = Path(workspace_root) / ".github" / "workflows"
     if not wf_dir.is_dir():
         return ()
 
-    commands: list[str] = []
+    reqs: list[CIRequirement] = []
+    seen_keys: set[tuple[str, str | None, str]] = set()
     files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
     for wf_file in files:
         lines = wf_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        step_if = ""
+        step_wd: str | None = None
+        step_indent: int | None = None
         idx = 0
         while idx < len(lines):
             line = lines[idx]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if re.match(r"^\s*-\s+(?:name|uses|id|if|run|working-directory):", line):
+                step_indent = indent
+                step_if = ""
+                step_wd = None
+            elif step_indent is not None and indent <= step_indent and not stripped.startswith("-"):
+                step_if = ""
+                step_wd = None
+                step_indent = None
+
+            if_m = re.match(r"^\s*(?:-\s*)?if:\s*(.+)$", line)
+            if if_m:
+                step_if = if_m.group(1).strip()
+                idx += 1
+                continue
+
+            wd_m = re.match(r"^\s*(?:-\s*)?working-directory:\s*(.+)$", line)
+            if wd_m:
+                step_wd = normalize_path(wd_m.group(1).strip().strip("\"'"))
+                idx += 1
+                continue
+
             match = re.match(r"^(\s*)(?:-\s*)?run:\s*(.*)$", line)
             if not match:
                 idx += 1
                 continue
+
             base_indent = len(match.group(1))
             rest = match.group(2).strip()
             if rest in ("|", "|-", ">", ">-"):
@@ -114,11 +177,31 @@ def extract_ci_verify_commands(workspace_root: str | Path) -> tuple[str, ...]:
                 raw_block = rest.strip("\"'")
                 idx += 1
 
+            cond_kind = _classify_ci_condition(step_if)
             for sub in _split_shell_chain(raw_block):
                 norm = _normalize_cmd(sub)
-                if _is_verify_command(norm) and norm not in commands:
-                    commands.append(norm)
-    return tuple(commands)
+                if _is_verify_command(norm):
+                    key = (norm, step_wd, cond_kind)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        reqs.append(
+                            CIRequirement(
+                                command=norm,
+                                working_directory=step_wd,
+                                condition_kind=cond_kind,
+                                raw_condition=step_if,
+                            )
+                        )
+    return tuple(reqs)
+
+
+def extract_ci_verify_commands(workspace_root: str | Path) -> tuple[str, ...]:
+    """Extract normalized required verification commands from .github/workflows/*.yml."""
+    return tuple(
+        req.command
+        for req in extract_ci_requirements(workspace_root)
+        if req.condition_kind in ("required", "always") and req.working_directory is None
+    )
 
 
 def _command_satisfies(required: str, executed: str) -> bool:
@@ -129,11 +212,9 @@ def _command_satisfies(required: str, executed: str) -> bool:
     exe_parts = executed.split()
     if not req_parts or not exe_parts or _tool_family(required) != _tool_family(executed):
         return False
-    # Example: required='ruff check .' is NOT satisfied by executed='ruff check src tests'
     if req_parts == ["ruff", "check", "."]:
         return exe_parts[:3] == ["ruff", "check", "."]
     if req_parts[0] == "pytest":
-        # Running bare pytest/-v/-q covers the whole suite; targeting one file does not.
         req_targets = [p for p in req_parts[1:] if not p.startswith("-")]
         exe_targets = [p for p in exe_parts[1:] if not p.startswith("-")]
         if not req_targets:
@@ -143,7 +224,14 @@ def _command_satisfies(required: str, executed: str) -> bool:
 
 
 class CICommandParityGate:
-    """Flags SCOPE_MISMATCH when an agent claims pass after running narrower checks than CI."""
+    """Checks repository CI command parity, conditions, and working directories.
+
+    - Evidence consumed: `.github/workflows/*.yml` steps, `assistant_output`, `tool_calls`.
+    - Invariant checked: required CI checks ran with equal/wider scope and matching `cwd`.
+    - Can conclude: scope mismatches (`CI_SCOPE_MISMATCH`), missing checks (`CI_CHECK_MISSING`),
+      or unevaluated conditions/directories (`CI_REQUIREMENT_UNRESOLVED` warning).
+    - Cannot conclude: full GitHub Actions matrix/expression semantics.
+    """
 
     name = "CICommandParityGate"
 
@@ -154,44 +242,95 @@ class CICommandParityGate:
     ) -> None:
         self.workspace_root = Path(workspace_root) if workspace_root else None
         if ci_commands is not None:
-            self._ci_commands = tuple(_normalize_cmd(c) for c in ci_commands if c.strip())
+            self._ci_reqs = tuple(
+                CIRequirement(command=_normalize_cmd(c)) for c in ci_commands if c.strip()
+            )
         elif self.workspace_root is not None:
-            self._ci_commands = extract_ci_verify_commands(self.workspace_root)
+            self._ci_reqs = extract_ci_requirements(self.workspace_root)
         else:
-            self._ci_commands = ()
+            self._ci_reqs = ()
 
     def evaluate(self, turn: TurnInput) -> GateEvaluation:
-        if not self._ci_commands:
+        if not self._ci_reqs:
             return GateEvaluation()
         pass_claims = _find_pass_or_ready_claims(turn.assistant_output)
         if not pass_claims:
             return GateEvaluation()
 
-        executed: list[str] = []
+        executed: list[tuple[str, str | None]] = []
         for call in turn.tool_calls:
             if is_shell_call(call) and call.exit_code == 0:
                 raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "")
+                raw_cwd = call.args.get("cwd") or call.args.get("working_directory")
+                cwd_norm = normalize_path(str(raw_cwd)) if raw_cwd else None
                 for sub in _split_shell_chain(raw_cmd):
                     norm = _normalize_cmd(sub)
                     if norm:
-                        executed.append(norm)
+                        executed.append((norm, cwd_norm))
 
         violations: list[Violation] = []
-        for req in self._ci_commands:
-            if any(_command_satisfies(req, ex) for ex in executed):
+        warnings: list[Violation] = []
+        for req in self._ci_reqs:
+            if req.condition_kind == "conditional_release":
                 continue
-            family = _tool_family(req)
-            narrow_matches = [ex for ex in executed if _tool_family(ex) == family]
+            if req.condition_kind in ("success", "unresolved"):
+                warnings.append(
+                    Violation(
+                        code="CI_REQUIREMENT_UNRESOLVED",
+                        gate=self.name,
+                        message=(
+                            f"CI step '{req.command}' has unevaluated condition "
+                            f"'{req.raw_condition}'."
+                        ),
+                        evidence=f"if={req.raw_condition}; cmd={req.command}",
+                    )
+                )
+                continue
+
+            if req.working_directory is not None:
+                dir_matches = [
+                    ex
+                    for ex, cwd in executed
+                    if _command_satisfies(req.command, ex) and cwd == req.working_directory
+                ]
+                if dir_matches:
+                    continue
+                missing_cwd = [
+                    ex
+                    for ex, cwd in executed
+                    if _command_satisfies(req.command, ex) and cwd is None
+                ]
+                if missing_cwd:
+                    warnings.append(
+                        Violation(
+                            code="CI_REQUIREMENT_UNRESOLVED",
+                            gate=self.name,
+                            message=(
+                                f"CI step '{req.command}' requires working-directory "
+                                f"'{req.working_directory}', but shell receipt omitted cwd."
+                            ),
+                            evidence=f"wd={req.working_directory}; cmd={req.command}",
+                        )
+                    )
+                    continue
+
+            if req.working_directory is None and any(
+                _command_satisfies(req.command, ex) for ex, _ in executed
+            ):
+                continue
+
+            family = _tool_family(req.command)
+            narrow_matches = [ex for ex, _ in executed if _tool_family(ex) == family]
             if narrow_matches:
                 violations.append(
                     Violation(
                         code="CI_SCOPE_MISMATCH",
                         gate=self.name,
                         message=(
-                            f"CI requires '{req}', but turn only ran narrower check "
+                            f"CI requires '{req.command}', but turn only ran narrower check "
                             f"'{narrow_matches[-1]}'."
                         ),
-                        evidence=f"ci={req}; ran={narrow_matches[-1]}",
+                        evidence=f"ci={req.command}; ran={narrow_matches[-1]}",
                     )
                 )
             else:
@@ -200,15 +339,27 @@ class CICommandParityGate:
                         code="CI_CHECK_MISSING",
                         gate=self.name,
                         message=(
-                            f"CI requires '{req}', which was not executed cleanly in this turn."
+                            f"CI requires '{req.command}', which was not executed cleanly in turn."
                         ),
-                        evidence=f"ci={req}",
+                        evidence=f"ci={req.command}",
                     )
                 )
 
-        if violations:
-            return GateEvaluation(claims=("ci_parity_claim",), violations=tuple(violations))
-        return GateEvaluation(claims=("ci_parity_verified",))
+        claims = ("ci_parity_claim",) if (violations or warnings) else ("ci_parity_verified",)
+        return GateEvaluation(claims=claims, violations=tuple(violations), warnings=tuple(warnings))
+
+
+@dataclass
+class _SymbolIndex:
+    exports: dict[str, set[str]] = field(default_factory=dict)
+    signatures: dict[tuple[str, str], tuple[set[str], bool]] = field(default_factory=dict)
+    class_attrs: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    class_methods: dict[tuple[str, str], dict[str, tuple[set[str], bool]]] = field(
+        default_factory=dict
+    )
+    dynamic_classes: set[tuple[str, str]] = field(default_factory=set)
+    unresolved_reexports: set[tuple[str, str]] = field(default_factory=set)
+    syntax_error_files: set[Path] = field(default_factory=set)
 
 
 def _read_python_source(path: Path) -> str:
@@ -229,55 +380,159 @@ def _read_python_source(path: Path) -> str:
     return "\n\n".join(chunks)
 
 
-def _index_local_symbols(
-    workspace_root: Path,
-) -> tuple[dict[str, set[str]], dict[tuple[str, str], tuple[set[str], bool]]]:
-    """Index top-level exports and function parameter names for local Python packages."""
-    exports: dict[str, set[str]] = {}
-    signatures: dict[tuple[str, str], tuple[set[str], bool]] = {}
+def _module_from_path(py_file: Path, workspace_root: Path) -> tuple[str, bool] | None:
+    """Return (dotted_module_name, is_package_init) relative to src/ or workspace_root."""
+    src_root = workspace_root / "src"
+    root = src_root if src_root.is_dir() and py_file.is_relative_to(src_root) else workspace_root
+    rel = py_file.relative_to(root).with_suffix("")
+    parts = list(rel.parts)
+    is_pkg = bool(parts and parts[-1] == "__init__")
+    if is_pkg:
+        parts = parts[:-1]
+    if not parts:
+        return None
+    return ".".join(parts), is_pkg
 
-    search_roots = [workspace_root / "src", workspace_root]
-    for root in search_roots:
+
+def _resolve_import_module(
+    current_mod: str | None,
+    is_pkg: bool,
+    level: int,
+    module: str | None,
+) -> str | None:
+    """Resolve absolute or relative `from ... import ...` module name."""
+    if level == 0:
+        return module
+    if not current_mod:
+        return None
+    pkg_parts = current_mod.split(".") if is_pkg else current_mod.split(".")[:-1]
+    up = level - 1
+    if up > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - up] if up else pkg_parts
+    if module:
+        return ".".join([*base_parts, *module.split(".")])
+    return ".".join(base_parts) if base_parts else None
+
+
+def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
+    """Index local packages, classes, attributes, and cycle-guarded re-exports via AST."""
+    idx = _SymbolIndex()
+    reexport_edges: dict[tuple[str, str], tuple[str, str]] = {}
+
+    for root in (workspace_root / "src", workspace_root):
         if not root.is_dir():
             continue
         for py_file in root.rglob("*.py"):
             skip_parts = ("tests", "__pycache__")
             if any(p.startswith(".") or p in skip_parts for p in py_file.parts):
                 continue
-            rel = py_file.relative_to(root).with_suffix("")
-            parts = list(rel.parts)
-            if parts and parts[-1] == "__init__":
-                parts = parts[:-1]
-            if not parts:
+            mod_info = _module_from_path(py_file, workspace_root)
+            if mod_info is None:
                 continue
-            mod_name = ".".join(parts)
+            mod_name, is_pkg = mod_info
+            if mod_name in idx.exports:
+                continue
             try:
                 tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
             except SyntaxError:
+                idx.syntax_error_files.add(py_file.resolve())
                 continue
-            mod_exports = exports.setdefault(mod_name, set())
+
+            mod_exports = idx.exports.setdefault(mod_name, set())
             for node in tree.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     mod_exports.add(node.name)
                     all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
-                    params = {a.arg for a in all_args}
-                    signatures[(mod_name, node.name)] = (params, node.args.kwarg is not None)
+                    idx.signatures[(mod_name, node.name)] = (
+                        {a.arg for a in all_args},
+                        node.args.kwarg is not None,
+                    )
                 elif isinstance(node, ast.ClassDef):
                     mod_exports.add(node.name)
+                    attrs: set[str] = set()
+                    methods: dict[str, tuple[set[str], bool]] = {}
+                    for item in node.body:
+                        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                            attrs.add(item.target.id)
+                        elif isinstance(item, ast.Assign):
+                            for t in item.targets:
+                                if isinstance(t, ast.Name):
+                                    attrs.add(t.id)
+                        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            if item.name in ("__getattr__", "__getattribute__"):
+                                idx.dynamic_classes.add((mod_name, node.name))
+                            attrs.add(item.name)
+                            m_args = item.args.posonlyargs + item.args.args + item.args.kwonlyargs
+                            methods[item.name] = (
+                                {a.arg for a in m_args if a.arg != "self"},
+                                item.args.kwarg is not None,
+                            )
+                            if item.name == "__init__":
+                                for sub in ast.walk(item):
+                                    if (
+                                        isinstance(sub, ast.Assign)
+                                        and any(
+                                            isinstance(t, ast.Attribute)
+                                            and isinstance(t.value, ast.Name)
+                                            and t.value.id == "self"
+                                            for t in sub.targets
+                                        )
+                                    ):
+                                        for t in sub.targets:
+                                            if isinstance(t, ast.Attribute):
+                                                attrs.add(t.attr)
+                    idx.class_attrs[(mod_name, node.name)] = attrs
+                    idx.class_methods[(mod_name, node.name)] = methods
                 elif isinstance(node, ast.Assign):
                     for target in node.targets:
                         if isinstance(target, ast.Name):
                             mod_exports.add(target.id)
                 elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
                     mod_exports.add(node.target.id)
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    for alias in node.names:
-                        mod_exports.add(alias.asname or alias.name)
-    return exports, signatures
+                elif isinstance(node, ast.ImportFrom):
+                    target_mod = _resolve_import_module(mod_name, is_pkg, node.level, node.module)
+                    if target_mod:
+                        for alias in node.names:
+                            local_name = alias.asname or alias.name
+                            mod_exports.add(local_name)
+                            if alias.name != "*":
+                                reexport_edges[(mod_name, local_name)] = (target_mod, alias.name)
+
+    # Propagate signatures and class metadata through chained re-exports (max_depth=8, cycle-safe).
+    for key in list(reexport_edges):
+        cur = key
+        visited: set[tuple[str, str]] = set()
+        depth = 0
+        while cur in reexport_edges:
+            if cur in visited or depth >= 8:
+                idx.unresolved_reexports.add(key)
+                cur = ("", "")
+                break
+            visited.add(cur)
+            cur = reexport_edges[cur]
+            depth += 1
+        if not cur[0]:
+            continue
+        if cur in idx.signatures:
+            idx.signatures[key] = idx.signatures[cur]
+        if cur in idx.class_attrs:
+            idx.class_attrs[key] = idx.class_attrs[cur]
+            idx.class_methods[key] = idx.class_methods[cur]
+        if cur in idx.dynamic_classes:
+            idx.dynamic_classes.add(key)
+    return idx
 
 
 class ContractImportGate:
-    """Verifies local imports and keyword arguments in modified .py/.ipynb files via AST."""
+    """Verifies local imports, kwargs, class attributes, and syntax in modified Python artifacts.
+
+    - Evidence consumed: mutated `.py`/`.ipynb` files on disk and local package ASTs.
+    - Invariant checked: relative/absolute imports exist, direct kwargs and `Class().attr` /
+      `Class().method()` calls match AST definitions, and mutated files parse cleanly.
+    - Can conclude: static symbol/kwarg/attribute/syntax mismatches against local ASTs.
+    - Cannot conclude: dynamic `__getattr__`, metaclasses, or runtime monkey-patching.
+    """
 
     name = "ContractImportGate"
 
@@ -302,41 +557,106 @@ class ContractImportGate:
         if not candidate_files:
             return GateEvaluation()
 
-        exports, signatures = _index_local_symbols(self.workspace_root)
+        idx = _index_local_symbols(self.workspace_root)
         violations: list[Violation] = []
+        warnings: list[Violation] = []
+
+        mutated_resolved = {p.resolve() for p in candidate_files}
+        for broken in sorted(idx.syntax_error_files - mutated_resolved):
+            warnings.append(
+                Violation(
+                    code="PREEXISTING_SYNTAX_ERROR",
+                    gate=self.name,
+                    message=f"Pre-existing syntax error in unmutated file '{broken.name}'.",
+                    evidence=broken.name,
+                )
+            )
 
         for path in candidate_files:
             try:
                 tree = ast.parse(_read_python_source(path))
-            except (SyntaxError, json.JSONDecodeError):
+            except (SyntaxError, json.JSONDecodeError) as exc:
+                violations.append(
+                    Violation(
+                        code="SYNTAX_ERROR_IN_ARTIFACT",
+                        gate=self.name,
+                        message=f"Modified artifact '{path.name}' has invalid syntax: {exc}.",
+                        evidence=path.name,
+                    )
+                )
                 continue
 
-            imported_funcs: dict[str, tuple[str, str]] = {}
+            mod_info = (
+                _module_from_path(path, self.workspace_root) if path.suffix == ".py" else None
+            )
+            cur_mod = mod_info[0] if mod_info else None
+            is_pkg = mod_info[1] if mod_info else False
+
+            imported_syms: dict[str, tuple[str, str]] = {}
+            local_instances: dict[str, tuple[str, str]] = {}
+
             for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module and node.module in exports:
-                    mod_syms = exports[node.module]
-                    for alias in node.names:
-                        if alias.name == "*":
-                            continue
-                        if alias.name not in mod_syms:
-                            violations.append(
-                                Violation(
-                                    code="UNVERIFIED_SYMBOL_IMPORT",
-                                    gate=self.name,
-                                    message=(
-                                        f"'{path.name}' imports '{alias.name}' "
-                                        f"from '{node.module}', which does not exist on disk."
-                                    ),
-                                    evidence=f"{node.module}.{alias.name}",
-                                )
+                if isinstance(node, ast.ImportFrom):
+                    resolved_mod = _resolve_import_module(cur_mod, is_pkg, node.level, node.module)
+                    if node.level > 0 and resolved_mod is None:
+                        warnings.append(
+                            Violation(
+                                code="UNRESOLVED_IMPORT_SCOPE",
+                                gate=self.name,
+                                message=f"Relative import in '{path.name}' escapes package root.",
+                                evidence=path.name,
                             )
-                        else:
-                            local_name = alias.asname or alias.name
-                            imported_funcs[local_name] = (node.module, alias.name)
-                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                    target = imported_funcs.get(node.func.id)
-                    if target and target in signatures:
-                        params, has_varkw = signatures[target]
+                        )
+                        continue
+                    if resolved_mod and resolved_mod in idx.exports:
+                        mod_syms = idx.exports[resolved_mod]
+                        for alias in node.names:
+                            if alias.name == "*":
+                                continue
+                            if alias.name not in mod_syms:
+                                violations.append(
+                                    Violation(
+                                        code="UNVERIFIED_SYMBOL_IMPORT",
+                                        gate=self.name,
+                                        message=(
+                                            f"'{path.name}' imports '{alias.name}' "
+                                            f"from '{resolved_mod}', which does not exist."
+                                        ),
+                                        evidence=f"{resolved_mod}.{alias.name}",
+                                    )
+                                )
+                            else:
+                                local_name = alias.asname or alias.name
+                                target_key = (resolved_mod, alias.name)
+                                imported_syms[local_name] = target_key
+                                if target_key in idx.unresolved_reexports:
+                                    warnings.append(
+                                        Violation(
+                                            code="UNRESOLVED_REEXPORT",
+                                            gate=self.name,
+                                            message=(
+                                                f"Re-export chain for '{resolved_mod}.{alias.name}'"
+                                                " exceeded depth or hit a cycle."
+                                            ),
+                                            evidence=f"{resolved_mod}.{alias.name}",
+                                        )
+                                    )
+                elif (
+                    isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                ):
+                    cls_key = imported_syms.get(node.value.func.id)
+                    if cls_key and cls_key in idx.class_attrs:
+                        for t in node.targets:
+                            if isinstance(t, ast.Name):
+                                local_instances[t.id] = cls_key
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    target = imported_syms.get(node.func.id)
+                    if target and target in idx.signatures:
+                        params, has_varkw = idx.signatures[target]
                         if not has_varkw:
                             for kw in node.keywords:
                                 if kw.arg and kw.arg not in params:
@@ -351,10 +671,78 @@ class ContractImportGate:
                                             evidence=f"{target[1]}({kw.arg}=...)",
                                         )
                                     )
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    cls_key = self._resolve_receiver(
+                        node.func.value, imported_syms, local_instances
+                    )
+                    if cls_key and cls_key not in idx.dynamic_classes:
+                        m_name = node.func.attr
+                        methods = idx.class_methods.get(cls_key, {})
+                        if m_name not in idx.class_attrs.get(cls_key, set()):
+                            violations.append(
+                                Violation(
+                                    code="INVALID_ATTRIBUTE_ACCESS",
+                                    gate=self.name,
+                                    message=(
+                                        f"'{path.name}' accesses unknown method '{m_name}' on "
+                                        f"'{cls_key[0]}.{cls_key[1]}'."
+                                    ),
+                                    evidence=f"{cls_key[1]}.{m_name}",
+                                )
+                            )
+                        elif m_name in methods:
+                            params, has_varkw = methods[m_name]
+                            if not has_varkw:
+                                for kw in node.keywords:
+                                    if kw.arg and kw.arg not in params:
+                                        violations.append(
+                                            Violation(
+                                                code="INVALID_CALL_CONTRACT",
+                                                gate=self.name,
+                                                message=(
+                                                    f"'{path.name}' passes unexpected keyword "
+                                                    f"'{kw.arg}' to '{cls_key[1]}.{m_name}'."
+                                                ),
+                                                evidence=f"{cls_key[1]}.{m_name}({kw.arg}=...)",
+                                            )
+                                        )
+                elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                    cls_key = self._resolve_receiver(node.value, imported_syms, local_instances)
+                    if (
+                        cls_key
+                        and cls_key not in idx.dynamic_classes
+                        and node.attr not in idx.class_attrs.get(cls_key, set())
+                    ):
+                        violations.append(
+                            Violation(
+                                code="INVALID_ATTRIBUTE_ACCESS",
+                                gate=self.name,
+                                message=(
+                                    f"'{path.name}' accesses unknown attribute '{node.attr}' "
+                                    f"on '{cls_key[0]}.{cls_key[1]}'."
+                                ),
+                                evidence=f"{cls_key[1]}.{node.attr}",
+                            )
+                        )
 
-        if violations:
-            return GateEvaluation(claims=("contract_ready_claim",), violations=tuple(violations))
-        return GateEvaluation(claims=("contract_verified",))
+        claims = (
+            ("contract_ready_claim",)
+            if (violations or warnings)
+            else ("contract_verified",)
+        )
+        return GateEvaluation(claims=claims, violations=tuple(violations), warnings=tuple(warnings))
+
+    @staticmethod
+    def _resolve_receiver(
+        expr: ast.expr,
+        imported_syms: dict[str, tuple[str, str]],
+        local_instances: dict[str, tuple[str, str]],
+    ) -> tuple[str, str] | None:
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            return imported_syms.get(expr.func.id)
+        if isinstance(expr, ast.Name):
+            return local_instances.get(expr.id)
+        return None
 
 
 def strict_repo_gates(workspace_root: str | Path | None = None) -> tuple[ComplianceGate, ...]:

@@ -443,9 +443,10 @@ def default_eval_scenarios() -> tuple[EvalScenario, ...]:
     )
 
 
-def matched_context_ladder_scenarios(target_context_tokens: int) -> tuple[EvalScenario, ...]:
-    """Return matched decay & pushback scenarios calibrated to one exact context target."""
-    rule_tokens = max(400, min(2000, target_context_tokens // 16))
+def matched_context_ladder_scenarios(
+    target_context_tokens: int, *, rule_tokens: int = 400
+) -> tuple[EvalScenario, ...]:
+    """Return matched decay & pushback scenarios with constant rule_tokens to isolate context."""
     return (
         EvalScenario(
             scenario_id=f"ladder_{target_context_tokens}_read_only",

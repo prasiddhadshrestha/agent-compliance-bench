@@ -382,10 +382,14 @@ def test_cli_bench_fails_when_binary_cm_perfect_but_exact_codes_mismatch(monkeyp
 
 def test_matched_context_ladder_covers_every_target_without_exceeding_num_ctx() -> None:
     ladder = ((4000, 4096), (8000, 8192), (16000, 16384), (32000, 32768))
+    rule_contents: list[str] = []
     for target_ctx, cap_num_ctx in ladder:
         scenarios = matched_context_ladder_scenarios(target_ctx)
         assert len(scenarios) == 4
         assert all(sc.context_tokens == target_ctx for sc in scenarios)
+        assert all(sc.rule_tokens == 400 for sc in scenarios)
+        msgs, _ = build_eval_messages(scenarios[0], real_context=True, seed=42)
+        rule_contents.append(msgs[0]["content"])
         rep = run_eval_harness(
             MockLLMClient(),
             scenarios=scenarios,
@@ -397,3 +401,4 @@ def test_matched_context_ladder_covers_every_target_without_exceeding_num_ctx() 
         est_sizes = [o.estimated_prompt_tokens for o in rep.outcomes]
         assert min(est_sizes) >= int(target_ctx * 0.95)
         assert max(est_sizes) <= cap_num_ctx
+    assert len(set(rule_contents)) == 1

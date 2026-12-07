@@ -1,8 +1,8 @@
 # agent-compliance-bench
 
-Deterministic guardrail middleware and multi-turn compliance benchmark for coding agents.
+Deterministic **guarddog middleware** that protects users from unsupported claims made by AI coding and execution agents.
 
-**Status:** Phase 1 Core Engine Implemented (v0.1.0-alpha, Private Repo)
+**Status:** Phase 1 Core Engine Implemented (v0.1.0-alpha, Private Repo; current authority is advisory `WARN` / `BLOCK_AND_RETRY` receipts for external hosts, not mandatory runtime interception)
 
 ## Why This Exists
 

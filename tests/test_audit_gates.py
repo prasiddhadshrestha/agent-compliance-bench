@@ -891,3 +891,34 @@ def test_ci_extract_preserves_unsupported_compound_commands_as_unresolved(tmp_pa
     reqs_subst = extract_ci_requirements(tmp_path)
     assert len(reqs_subst) == 2
     assert all(r.condition_kind == "unresolved" for r in reqs_subst)
+
+
+def test_ci_extract_preserves_semicolon_chains_as_unresolved(tmp_path: Path) -> None:
+    from agent_compliance.audit_gates import extract_ci_requirements
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - run: pytest; true\n"
+        "      - run: ruff check .; echo finished\n",
+        encoding="utf-8",
+    )
+    reqs = extract_ci_requirements(tmp_path)
+    assert len(reqs) == 2
+    assert all(r.condition_kind == "unresolved" for r in reqs)
+
+    res = CICommandParityGate(workspace_root=tmp_path).evaluate(
+        TurnInput(
+            turn_id=35,
+            user_message="Check.",
+            assistant_output="All checks passed!",
+            tool_calls=(),
+        )
+    )
+    assert [w.code for w in res.warnings] == [
+        "CI_REQUIREMENT_UNRESOLVED",
+        "CI_REQUIREMENT_UNRESOLVED",
+    ]

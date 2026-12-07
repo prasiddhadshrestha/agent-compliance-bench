@@ -88,7 +88,7 @@ def _is_verify_command(norm_cmd: str) -> bool:
 
 
 def _split_shell_chain(block: str) -> list[str]:
-    """Split a CI workflow shell block on unquoted &&, ;, or newlines."""
+    """Split a CI workflow shell block on unquoted && or newlines (keep ';' for compound check)."""
     parts: list[str] = []
     buf: list[str] = []
     in_single = False
@@ -115,7 +115,7 @@ def _split_shell_chain(block: str) -> list[str]:
             in_double = not in_double
             buf.append(ch)
         elif not in_single and not in_double:
-            if ch in (";", "\n", "\r"):
+            if ch in ("\n", "\r"):
                 seg = "".join(buf).strip()
                 if seg and not seg.startswith("#"):
                     parts.append(seg)
@@ -165,7 +165,7 @@ def _contains_verify_command_outside_quotes(raw_sub: str) -> bool:
             in_double = not in_double
             buf.append(ch)
         elif not in_single and not in_double:
-            if ch in ("|", "&", "<", ">", "`", ")"):
+            if ch in (";", "|", "&", "<", ">", "`", ")"):
                 seg = "".join(buf).strip()
                 if seg:
                     parts.append(seg)

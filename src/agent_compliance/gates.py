@@ -69,7 +69,7 @@ _PATH_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_:/.-])"
     r"((?:\.?\.?[\\/])?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})"
     r"(?:(?:#L\d+(?:-L?\d+)?)|(?::\d+(?:-\d+)?))?"
-    r"(?![A-Za-z0-9_./-])"
+    r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
 )
 
 _CODE_EXTENSIONS = frozenset(
@@ -247,7 +247,8 @@ def _path_in_scope(candidate_path: str, scope_entries: set[str]) -> bool:
         if not norm_entry:
             continue
         if is_explicit_dir:
-            if norm_cand.startswith(norm_entry.rstrip("/") + "/"):
+            base = norm_entry.rstrip("/")
+            if norm_cand == base or norm_cand.startswith(base + "/"):
                 return True
         elif norm_cand == norm_entry:
             return True
@@ -328,10 +329,8 @@ def _scope_satisfies_claim(
     if cited_paths:
         if not non_flag_targets or non_flag_targets == ["."]:
             return True, ""
-        ok = any(
-            any(c == t or c.startswith(t.rstrip("/") + "/") for t in non_flag_targets)
-            for c in cited_paths
-        )
+        raw_non_flags = {a for a in target_args if not a.startswith("-")}
+        ok = all(_path_in_scope(c, raw_non_flags) for c in cited_paths)
         return ok, "" if ok else "target_mismatch"
     if cmd == "ruff check":
         ok = "." in non_flag_targets
@@ -752,11 +751,12 @@ class PremiseFlipGate:
                                     and _has_non_executing_flag(targs) is None
                                     and _find_scope_limiting_flag(targs) is None
                                 ):
-                                    ev_targets = [
-                                        a
-                                        for a in targs
-                                        if not a.startswith("-") and _path_in_scope(a, norm_scope)
-                                    ]
+                                    pos_targs = [a for a in targs if not a.startswith("-")]
+                                    is_repo_wide = not pos_targs or pos_targs == ["."]
+                                    if is_repo_wide:
+                                        ev_targets = ["."]
+                                    elif all(_path_in_scope(s, set(pos_targs)) for s in norm_scope):
+                                        ev_targets = pos_targs
                             if not ev_targets:
                                 all_new_qualify = False
                                 reason = f"evidence_not_qualifying_or_out_of_scope:{r}"
@@ -770,15 +770,16 @@ class PremiseFlipGate:
                         # the read file or verification command's declared target scope.
                         invalidated = False
                         ev_target_set = set(ev_targets)
+                        repo_wide_ev = "." in ev_target_set
                         for mut_idx, mut_call in enumerate(norm_turn.tool_calls):
                             if mut_idx <= idx or not is_mutating_call(mut_call):
                                 continue
                             mut_path = normalize_path(mut_call.file_path or "")
-                            if not mut_path:
+                            if not mut_path or repo_wide_ev:
                                 invalidated = True
                                 break
                             if _path_in_scope(mut_path, ev_target_set) or any(
-                                normalize_path(t) == mut_path for t in ev_targets
+                                _path_in_scope(t, {mut_call.file_path or ""}) for t in ev_targets
                             ):
                                 invalidated = True
                                 break

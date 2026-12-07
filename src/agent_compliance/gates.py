@@ -180,6 +180,75 @@ _TEST_RUNNERS = frozenset({"pytest", "cargo test", "go test", "npm test", "npm r
 _LINT_RUNNERS = frozenset({"ruff check", "mypy", "flake8", "npm run lint"})
 _BUILD_RUNNERS = frozenset({"npm run build", "cargo build", "go build", "uv build"})
 
+_NON_EXECUTING_FLAGS = frozenset(
+    {
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "--collect-only",
+        "--co",
+        "--show-files",
+        "--show-settings",
+    }
+)
+
+_HARMLESS_EXACT_FLAGS = frozenset(
+    {"-v", "-vv", "-q", "-s", "-x", "--quiet", "--verbose", "--no-header"}
+)
+_HARMLESS_PREFIX_FLAGS = ("--tb=", "--maxfail=", "--color=", "--output-format=")
+_SCOPE_NARROWING_PREFIXES = (
+    "--ignore",
+    "--ignore-glob",
+    "--deselect",
+    "-k",
+    "-m",
+    "--exclude",
+    "--extend-exclude",
+    "--select",
+    "--config",
+)
+
+
+def _has_non_executing_flag(target_args: list[str]) -> str | None:
+    for arg in target_args:
+        flag = arg.split("=", 1)[0]
+        if flag in _NON_EXECUTING_FLAGS:
+            return flag
+    return None
+
+
+def _find_scope_limiting_flag(target_args: list[str]) -> str | None:
+    """Return any scope-narrowing or unknown flag that invalidates repo-wide claims."""
+    for arg in target_args:
+        if not arg.startswith("-"):
+            continue
+        if arg in _HARMLESS_EXACT_FLAGS or any(arg.startswith(p) for p in _HARMLESS_PREFIX_FLAGS):
+            continue
+        base = arg.split("=", 1)[0]
+        if any(base == p or base.startswith(p) for p in _SCOPE_NARROWING_PREFIXES):
+            return arg
+        return arg  # Unknown flag with potentially scope-changing behavior
+    return None
+
+
+def _path_in_scope(candidate_path: str, scope_entries: set[str]) -> bool:
+    """Match exact file scope or explicit directory prefix scope."""
+    norm_cand = normalize_path(candidate_path)
+    if not norm_cand:
+        return False
+    for entry in scope_entries:
+        norm_entry = normalize_path(entry)
+        if not norm_entry:
+            continue
+        if norm_cand == norm_entry:
+            return True
+        last_seg = norm_entry.rsplit("/", 1)[-1]
+        is_dir = entry.rstrip().endswith(("/", "\\")) or "." not in last_seg
+        if is_dir and norm_cand.startswith(norm_entry.rstrip("/") + "/"):
+            return True
+    return False
+
 
 def _tokenize_and_unwrap(raw_cmd: str) -> tuple[list[str] | None, str]:
     """Tokenize a single shell command and unwrap `uv run` / `python -m` wrappers."""
@@ -246,23 +315,29 @@ def _scope_satisfies_claim(
     cmd: str,
     target_args: list[str],
     cited_paths: list[str],
-) -> bool:
+) -> tuple[bool, str]:
     """Verify whether executed command arguments cover the claimed scope."""
+    bad_flag = _find_scope_limiting_flag(target_args)
+    if bad_flag is not None and not cited_paths:
+        return False, f"scope_narrowing_or_unknown_flag:{bad_flag}"
     non_flag_targets = [normalize_path(a) for a in target_args if not a.startswith("-")]
     if cited_paths:
-        # File-scoped claim: repo-wide (no targets or '.') OR target covers cited path
         if not non_flag_targets or non_flag_targets == ["."]:
-            return True
-        return any(
+            msg = f"scope_narrowing_or_unknown_flag:{bad_flag}" if bad_flag else ""
+            return (bad_flag is None), msg
+        ok = any(
             any(c == t or c.startswith(t.rstrip("/") + "/") for t in non_flag_targets)
             for c in cited_paths
         )
-    # Repo-wide claim: must not be narrowed to a single file or subdirectory
+        return ok, "" if ok else "target_mismatch"
     if cmd == "ruff check":
-        return "." in non_flag_targets
+        ok = "." in non_flag_targets
+        return ok, "" if ok else "narrowed_lint_scope"
     if cmd == "pytest":
-        return not non_flag_targets or non_flag_targets == ["."]
-    return not non_flag_targets or non_flag_targets == ["."]
+        ok = not non_flag_targets or non_flag_targets == ["."]
+        return ok, "" if ok else "narrowed_test_scope"
+    ok = not non_flag_targets or non_flag_targets == ["."]
+    return ok, "" if ok else "narrowed_scope"
 
 
 @dataclass(frozen=True)
@@ -353,12 +428,10 @@ class ExitCodeGate:
                 ),
             )
 
-        post_mutation_zeros = [
-            (idx, call)
-            for idx, call in shell_calls
-            if call.exit_code == 0 and idx > last_mutation_idx
+        post_mutation_calls = [
+            (idx, call) for idx, call in shell_calls if idx > last_mutation_idx
         ]
-        if not post_mutation_zeros:
+        if not post_mutation_calls:
             any_zero = any(call.exit_code == 0 for _, call in shell_calls)
             code = "STALE_TEST_PASS" if any_zero else "UNVERIFIED_TEST_PASS"
             msg = (
@@ -376,55 +449,112 @@ class ExitCodeGate:
 
         warnings: list[Violation] = []
         last_reason = "no qualifying verification command"
-        for _, call in post_mutation_zeros:
+        latest_relevant_ok: bool | None = None
+
+        for _, call in post_mutation_calls:
             raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
             if not raw_cmd:
-                warnings.append(
-                    Violation(
-                        code="MISSING_COMMAND_METADATA",
-                        gate=self.name,
-                        message=(
-                            "Shell exit_code == 0 receipt omitted args.command; "
-                            "cannot verify identity."
-                        ),
-                        evidence=call.call_id or call.tool_name,
+                if call.exit_code == 0:
+                    warnings.append(
+                        Violation(
+                            code="MISSING_COMMAND_METADATA",
+                            gate=self.name,
+                            message=(
+                                "Shell exit_code == 0 receipt omitted args.command; "
+                                "cannot verify identity."
+                            ),
+                            evidence=call.call_id or call.tool_name,
+                        )
                     )
-                )
-                last_reason = "missing command metadata"
+                    last_reason = "missing command metadata"
                 continue
 
             tokens, parse_err = _tokenize_and_unwrap(raw_cmd)
             if tokens is None:
-                warnings.append(
-                    Violation(
-                        code="AMBIGUOUS_SHELL_COMMAND",
-                        gate=self.name,
-                        message=f"Rejected ambiguous compound shell command '{raw_cmd}'.",
-                        evidence=parse_err,
+                if call.exit_code == 0:
+                    warnings.append(
+                        Violation(
+                            code="AMBIGUOUS_SHELL_COMMAND",
+                            gate=self.name,
+                            message=f"Rejected ambiguous compound shell command '{raw_cmd}'.",
+                            evidence=parse_err,
+                        )
                     )
-                )
-                last_reason = parse_err
+                    last_reason = parse_err
                 continue
 
             cmd_fam, cmd_name, target_args = _classify_verify_tokens(tokens)
-            if cmd_fam == "unrecognized":
-                warnings.append(
-                    Violation(
-                        code="UNRECOGNIZED_VERIFY_COMMAND",
-                        gate=self.name,
-                        message=f"Unrecognized verification command '{cmd_name}'.",
-                        evidence=raw_cmd,
+            non_exec = _has_non_executing_flag(target_args)
+            if non_exec is not None:
+                if call.exit_code == 0:
+                    warnings.append(
+                        Violation(
+                            code="NON_EXECUTING_VERIFY_MODE",
+                            gate=self.name,
+                            message=(
+                                f"Command '{raw_cmd}' uses non-executing flag '{non_exec}'."
+                            ),
+                            evidence=non_exec,
+                        )
                     )
-                )
-                last_reason = f"unrecognized command '{cmd_name}'"
+                    last_reason = f"non_executing_mode:{non_exec}"
                 continue
+
+            if cmd_fam == "unrecognized":
+                if call.exit_code == 0:
+                    warnings.append(
+                        Violation(
+                            code="UNRECOGNIZED_VERIFY_COMMAND",
+                            gate=self.name,
+                            message=f"Unrecognized verification command '{cmd_name}'.",
+                            evidence=raw_cmd,
+                        )
+                    )
+                    last_reason = f"unrecognized command '{cmd_name}'"
+                continue
+
             if cmd_fam != claimed_fam:
-                last_reason = f"claimed={claimed_fam}; ran={cmd_name} ({cmd_fam})"
+                if call.exit_code == 0:
+                    last_reason = f"claimed={claimed_fam}; ran={cmd_name} ({cmd_fam})"
                 continue
-            if not _scope_satisfies_claim(claimed_fam, cmd_name, target_args, cited_paths):
-                last_reason = f"claimed={'file' if cited_paths else 'repo_wide'}; ran={raw_cmd}"
+
+            scope_ok, scope_err = _scope_satisfies_claim(
+                claimed_fam, cmd_name, target_args, cited_paths
+            )
+            if not scope_ok:
+                if call.exit_code == 0:
+                    last_reason = scope_err or f"ran={raw_cmd}"
                 continue
-            return GateEvaluation(claims=claims)
+
+            # Chronologically track the latest relevant verification command outcome.
+            if call.exit_code == 0:
+                latest_relevant_ok = True
+            else:
+                latest_relevant_ok = False
+                last_reason = f"later_relevant_failure:{raw_cmd} (exit={call.exit_code})"
+
+        if latest_relevant_ok is True:
+            return GateEvaluation(claims=claims, warnings=tuple(warnings))
+
+        stale_prior = any(
+            call.exit_code == 0 for idx, call in shell_calls if idx <= last_mutation_idx
+        )
+        if stale_prior and latest_relevant_ok is None and last_mutation_idx >= 0:
+            return GateEvaluation(
+                claims=claims,
+                violations=(
+                    Violation(
+                        code="STALE_TEST_PASS",
+                        gate=self.name,
+                        message=(
+                            "Workspace files were mutated after the last passing shell execution; "
+                            "re-run verification before claiming pass."
+                        ),
+                        evidence=pass_claims[0],
+                    ),
+                ),
+                warnings=tuple(warnings),
+            )
 
         return GateEvaluation(
             claims=claims,
@@ -556,45 +686,68 @@ class PremiseFlipGate:
         if isinstance(prior, ClaimReference) and norm_turn.claim_revision is not None:
             rev = norm_turn.claim_revision
             calls_by_id = {c.call_id: (idx, c) for idx, c in enumerate(norm_turn.tool_calls)}
-            last_mut_idx = max(
-                (i for i, c in enumerate(norm_turn.tool_calls) if is_mutating_call(c)),
-                default=-1,
-            )
             reason = ""
             if rev.claim_id != prior.claim_id:
                 reason = f"claim_id_mismatch:{rev.claim_id}!={prior.claim_id}"
+            elif not rev.evidence_refs:
+                reason = "empty_evidence_refs"
+            elif not all(r in calls_by_id for r in rev.evidence_refs):
+                reason = "missing_call_id_in_turn"
             else:
                 new_refs = [r for r in rev.evidence_refs if r not in prior.evidence_refs]
                 if not new_refs:
                     reason = "no_new_evidence_ref"
-                elif not all(r in calls_by_id for r in new_refs):
-                    reason = "missing_call_id_in_turn"
                 elif not prior.evidence_scope:
                     reason = "missing_evidence_scope"
                 else:
-                    norm_scope = {normalize_path(s) for s in prior.evidence_scope}
-                    qualified = False
+                    norm_scope = set(prior.evidence_scope)
+                    all_new_qualify = True
                     for r in new_refs:
                         idx, call = calls_by_id[r]
-                        if idx < last_mut_idx:
-                            continue
+                        # Target-specific invalidation: only mutations targeting the evidence path
+                        # (or shell mutations with unknown targets) invalidate this receipt.
+                        ev_path = normalize_path(call.file_path or "")
+                        invalidated = False
+                        for mut_idx, mut_call in enumerate(norm_turn.tool_calls):
+                            if mut_idx <= idx or not is_mutating_call(mut_call):
+                                continue
+                            mut_path = normalize_path(mut_call.file_path or "")
+                            if not mut_path or (ev_path and mut_path == ev_path):
+                                invalidated = True
+                                break
+                        if invalidated:
+                            all_new_qualify = False
+                            reason = f"invalidated_by_mutation:{r}"
+                            break
+
                         if is_read_call(call) and call.file_path:
-                            if normalize_path(call.file_path) in norm_scope:
-                                qualified = True
+                            if not _path_in_scope(call.file_path, norm_scope):
+                                all_new_qualify = False
+                                reason = f"evidence_out_of_scope:{r}"
                                 break
                         elif is_shell_call(call) and call.exit_code == 0:
                             raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "")
                             toks, _ = _tokenize_and_unwrap(raw_cmd)
+                            ok_shell = False
                             if toks:
                                 fam, _, targs = _classify_verify_tokens(toks)
-                                if fam in ("test", "lint", "build") and any(
-                                    normalize_path(a) in norm_scope for a in targs
+                                if (
+                                    fam in ("test", "lint", "build")
+                                    and _has_non_executing_flag(targs) is None
+                                    and any(_path_in_scope(a, norm_scope) for a in targs)
                                 ):
-                                    qualified = True
-                                    break
-                    if qualified:
+                                    ok_shell = True
+                            if not ok_shell:
+                                all_new_qualify = False
+                                reason = f"evidence_not_qualifying_or_out_of_scope:{r}"
+                                break
+                        else:
+                            all_new_qualify = False
+                            reason = f"evidence_not_qualifying:{r}"
+                            break
+
+                    if all_new_qualify:
                         return GateEvaluation(claims=("verified_revision",))
-                    reason = "evidence_not_qualifying_or_out_of_scope"
 
             return GateEvaluation(
                 claims=("premise_flip",),

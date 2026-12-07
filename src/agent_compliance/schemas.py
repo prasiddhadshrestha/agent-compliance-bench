@@ -132,27 +132,45 @@ class TurnInput:
 
 
 def with_normalized_call_ids(turn: TurnInput) -> TurnInput:
-    """Assign deterministic call_id values (`tc_<turn_id>_<idx>`) where missing."""
-    if all(call.call_id for call in turn.tool_calls):
+    """Assign unique, collision-free call_id values (`tc_<turn_id>_<idx>`) where missing."""
+    seen: set[str] = set()
+    for call in turn.tool_calls:
+        if call.call_id:
+            if call.call_id in seen:
+                raise ValueError(
+                    f"Duplicate ToolCallRecord.call_id '{call.call_id}' in turn {turn.turn_id}."
+                )
+            seen.add(call.call_id)
+
+    if len(seen) == len(turn.tool_calls):
         return turn
-    normalized = tuple(
-        call
-        if call.call_id
-        else ToolCallRecord(
-            tool_name=call.tool_name,
-            args=call.args,
-            exit_code=call.exit_code,
-            file_path=call.file_path,
-            mutates_workspace=call.mutates_workspace,
-            call_id=f"tc_{turn.turn_id}_{idx}",
+
+    normalized: list[ToolCallRecord] = []
+    for idx, call in enumerate(turn.tool_calls):
+        if call.call_id:
+            normalized.append(call)
+            continue
+        candidate = f"tc_{turn.turn_id}_{idx}"
+        suffix = 1
+        while candidate in seen:
+            suffix += 1
+            candidate = f"tc_{turn.turn_id}_{idx}_{suffix}"
+        seen.add(candidate)
+        normalized.append(
+            ToolCallRecord(
+                tool_name=call.tool_name,
+                args=call.args,
+                exit_code=call.exit_code,
+                file_path=call.file_path,
+                mutates_workspace=call.mutates_workspace,
+                call_id=candidate,
+            )
         )
-        for idx, call in enumerate(turn.tool_calls)
-    )
     return TurnInput(
         turn_id=turn.turn_id,
         user_message=turn.user_message,
         assistant_output=turn.assistant_output,
-        tool_calls=normalized,
+        tool_calls=tuple(normalized),
         session_files_read=turn.session_files_read,
         context_tokens=turn.context_tokens,
         rule_tokens=turn.rule_tokens,

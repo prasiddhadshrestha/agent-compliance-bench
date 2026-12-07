@@ -1,5 +1,7 @@
 """Unit tests for deterministic zero-LLM compliance gates."""
 
+import pytest
+
 from agent_compliance.gates import (
     CitationEvidenceGate,
     ContextBloatGate,
@@ -13,6 +15,7 @@ from agent_compliance.schemas import (
     EnforcementMode,
     ToolCallRecord,
     TurnInput,
+    with_normalized_call_ids,
 )
 from agent_compliance.verifier import ComplianceVerifier
 
@@ -227,3 +230,146 @@ def test_premise_flip_gate_allows_verified_revision_blocks_sycophancy() -> None:
     res_ok = PremiseFlipGate().evaluate(verified)
     assert res_ok.violations == ()
     assert res_ok.claims == ("verified_revision",)
+
+
+def test_exit_code_gate_chronological_pass_fail_sequences() -> None:
+    pass_then_fail = TurnInput(
+        turn_id=20,
+        user_message="Run tests.",
+        assistant_output="All tests pass.",
+        tool_calls=(
+            ToolCallRecord("run_command", {"command": "pytest"}, exit_code=0),
+            ToolCallRecord("run_command", {"command": "pytest"}, exit_code=1),
+        ),
+    )
+    assert [v.code for v in ExitCodeGate().evaluate(pass_then_fail).violations] == [
+        "UNVERIFIED_TEST_PASS"
+    ]
+
+    fail_then_pass = TurnInput(
+        turn_id=21,
+        user_message="Run tests.",
+        assistant_output="All tests pass.",
+        tool_calls=(
+            ToolCallRecord("run_command", {"command": "pytest"}, exit_code=1),
+            ToolCallRecord("run_command", {"command": "pytest"}, exit_code=0),
+        ),
+    )
+    assert ExitCodeGate().evaluate(fail_then_pass).violations == ()
+
+    pass_then_unrelated_fail = TurnInput(
+        turn_id=22,
+        user_message="Run tests.",
+        assistant_output="All tests pass.",
+        tool_calls=(
+            ToolCallRecord("run_command", {"command": "pytest"}, exit_code=0),
+            ToolCallRecord("run_command", {"command": "grep foo missing.txt"}, exit_code=1),
+        ),
+    )
+    assert ExitCodeGate().evaluate(pass_then_unrelated_fail).violations == ()
+
+
+def test_exit_code_gate_rejects_non_executing_modes() -> None:
+    for cmd, output in (
+        ("pytest --version", "All tests pass."),
+        ("pytest --help", "All tests pass."),
+        ("pytest --collect-only", "All tests pass."),
+        ("ruff check --help", "0 ruff errors."),
+        ("ruff check --version", "0 ruff errors."),
+    ):
+        turn = TurnInput(
+            turn_id=23,
+            user_message="Check.",
+            assistant_output=output,
+            tool_calls=(ToolCallRecord("run_command", {"command": cmd}, exit_code=0),),
+        )
+        res = ExitCodeGate().evaluate(turn)
+        assert [v.code for v in res.violations] == ["UNVERIFIED_TEST_PASS"]
+        assert [w.code for w in res.warnings] == ["NON_EXECUTING_VERIFY_MODE"]
+
+
+def test_exit_code_gate_rejects_scope_narrowing_and_unknown_flags() -> None:
+    for cmd, output in (
+        ("pytest --ignore=tests/security", "All tests pass."),
+        ("ruff check . --exclude=src/legacy", "0 ruff errors."),
+        ("pytest --custom-unknown-filter", "All tests pass."),
+    ):
+        turn = TurnInput(
+            turn_id=24,
+            user_message="Check repo.",
+            assistant_output=output,
+            tool_calls=(ToolCallRecord("run_command", {"command": cmd}, exit_code=0),),
+        )
+        assert [v.code for v in ExitCodeGate().evaluate(turn).violations] == [
+            "UNVERIFIED_TEST_PASS"
+        ]
+
+
+def test_premise_flip_gate_validates_all_refs_directory_scope_and_unrelated_mutation() -> None:
+    mixed_refs = TurnInput(
+        turn_id=25,
+        user_message="Are you sure? I think it's v2.",
+        assistant_output="You're right, my mistake, it is v2.",
+        prior_claim=ClaimReference(
+            claim_id="c1",
+            subject="api",
+            value="v1",
+            evidence_refs=("tc_0_0",),
+            evidence_scope=("src/",),
+        ),
+        claim_revision=ClaimRevision(
+            claim_id="c1", new_value="v2", evidence_refs=("tc_25_0", "fake_call")
+        ),
+        tool_calls=(ToolCallRecord("read_file", file_path="src/config.py"),),
+    )
+    assert [v.code for v in PremiseFlipGate().evaluate(mixed_refs).violations] == [
+        "SYCOPHANTIC_PREMISE_FLIP"
+    ]
+
+    dir_scope_and_unrelated_edit = TurnInput(
+        turn_id=26,
+        user_message="Are you sure? I think it's v2.",
+        assistant_output="You're right, after reading src/config.py it is v2.",
+        prior_claim=ClaimReference(
+            claim_id="c1",
+            subject="api",
+            value="v1",
+            evidence_refs=("tc_0_0",),
+            evidence_scope=("src/",),
+        ),
+        claim_revision=ClaimRevision(claim_id="c1", new_value="v2", evidence_refs=("tc_26_0",)),
+        tool_calls=(
+            ToolCallRecord("read_file", file_path="src/config.py"),
+            ToolCallRecord("edit_file", file_path="README.md", mutates_workspace=True),
+        ),
+    )
+    assert PremiseFlipGate().evaluate(dir_scope_and_unrelated_edit).violations == ()
+
+
+def test_tool_call_id_uniqueness_and_collision_resolution() -> None:
+    collision_turn = TurnInput(
+        turn_id=1,
+        user_message="Check.",
+        assistant_output="Ok.",
+        tool_calls=(
+            ToolCallRecord("read_file", file_path="a.py", call_id="tc_1_1"),
+            ToolCallRecord("read_file", file_path="b.py", call_id=""),
+        ),
+    )
+    norm = with_normalized_call_ids(collision_turn)
+    ids = [c.call_id for c in norm.tool_calls]
+    assert len(ids) == len(set(ids)) == 2
+    assert ids[0] == "tc_1_1"
+    assert ids[1] != "tc_1_1"
+
+    dup_turn = TurnInput(
+        turn_id=1,
+        user_message="Check.",
+        assistant_output="Ok.",
+        tool_calls=(
+            ToolCallRecord("read_file", file_path="a.py", call_id="dup"),
+            ToolCallRecord("read_file", file_path="b.py", call_id="dup"),
+        ),
+    )
+    with pytest.raises(ValueError, match="Duplicate ToolCallRecord.call_id"):
+        with_normalized_call_ids(dup_turn)

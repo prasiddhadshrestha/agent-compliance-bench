@@ -19,7 +19,7 @@ Complete technical map of what is built on `main`, how Module A and Module B plu
 | [src/agent_compliance/eval_harness.py](../src/agent_compliance/eval_harness.py) | Module B A/B compliance & pushback harness (`OpenAICompatibleClient`, native `OllamaClient` w/ `options.num_ctx`, `MockLLMClient`, seeded `real_context` + `rule_placement`, pre/postflight capacity checks, warning telemetry). |
 | [src/agent_compliance/cli.py](../src/agent_compliance/cli.py) | `acb` CLI subcommands: `bench`, `verify`, `mcp`, and `eval`. |
 | [notebooks/kaggle_eval_runner.ipynb](../notebooks/kaggle_eval_runner.ipynb) | Zero-cost cloud GPU runner launching local `Ollama` (`qwen3:4b`, `qwen3:8b`) on Kaggle `T4` / `T4 x2` to execute Module B sweeps. |
-| [tests/](../tests/) | Unit and integration suite (`74` tests across `test_gates.py`, `test_audit_gates.py`, `test_verifier_and_bench.py`, `test_mcp_server.py`, `test_eval_harness.py`, `test_adversarial_v011.py`, `test_v020_eval_and_bench.py`). |
+| [tests/](../tests/) | Unit and integration suite (`78` tests across `test_gates.py`, `test_audit_gates.py`, `test_verifier_and_bench.py`, `test_mcp_server.py`, `test_eval_harness.py`, `test_adversarial_v011.py`, `test_v020_eval_and_bench.py`). |
 | [.github/workflows/ci.yml](../.github/workflows/ci.yml) | Ubuntu GitHub Actions workflow running `uv sync`, `ruff check .`, `pytest -v`, `acb bench`, and `acb eval --mock`. |
 
 ---

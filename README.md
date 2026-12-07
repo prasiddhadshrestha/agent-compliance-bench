@@ -72,7 +72,7 @@ Validated across 16 deterministic synthetic turn transcripts (8 violation cases 
 | Precision / Recall / F1 | `1.000` / `1.000` / `1.000` (curated fixtures) |
 | False Positive Rate | `0.000` |
 | Deterministic Gate Latency (`p50` / `p95`, 50 iters) | `0.089 ms/turn` / `0.209 ms/turn` (`basic`) |
-| Unit Tests | `74 / 74` passed (`pytest -v`) |
+| Unit Tests | `78 / 78` passed (`pytest -v`) |
 
 ## License
 

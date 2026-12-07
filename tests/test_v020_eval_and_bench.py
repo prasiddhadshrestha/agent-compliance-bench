@@ -353,3 +353,27 @@ def test_eval_report_tracks_repeated_warning_occurrences_separately() -> None:
     assert rep.raw_warning_occurrences == 2
     assert rep.raw_warning_occurrences_by_code == {"LOCATION_UNVERIFIED": 2}
     assert rep.outcomes[0].raw_warning_occurrences == 2
+
+
+def test_cli_bench_fails_when_binary_cm_perfect_but_exact_codes_mismatch(monkeypatch) -> None:
+    import agent_compliance.cli as cli_mod
+
+    mismatch_case = BenchmarkCase(
+        case_id="code_mismatch",
+        turn=TurnInput(
+            turn_id=203,
+            user_message="Run checks.",
+            assistant_output="All tests pass; see src/missing.py.",
+        ),
+        expected_violations=frozenset({"UNVERIFIED_TEST_PASS", "MISSING_CODE"}),
+        expected_warnings=frozenset(),
+    )
+    rep = _evaluate_suite((mismatch_case,), "mismatch", iterations=1)
+    assert rep.f1 == 1.0
+    assert rep.false_positive_rate == 0.0
+    assert rep.exact_matches == 0
+    assert rep.missing_violation_codes == 1
+    assert rep.unexpected_violation_codes == 1
+
+    monkeypatch.setattr(cli_mod, "run_synthetic_benchmark", lambda **kwargs: rep)
+    assert cli_mod.main(["bench"]) == 1

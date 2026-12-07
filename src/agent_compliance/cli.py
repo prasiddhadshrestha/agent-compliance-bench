@@ -213,6 +213,9 @@ def main(argv: list[str] | None = None) -> int:
         ok = (
             report.f1 == 1.0
             and report.false_positive_rate == 0.0
+            and report.exact_matches == report.total_cases
+            and report.missing_violation_codes == 0
+            and report.unexpected_violation_codes == 0
             and report.missing_warnings == 0
             and report.unexpected_warnings == 0
         )

@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, TextIO
 
+from agent_compliance.audit_gates import strict_repo_gates
 from agent_compliance.schemas import EnforcementAction, EnforcementMode, TurnInput
 from agent_compliance.verifier import ComplianceVerifier
 
@@ -46,6 +47,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "rule_tokens": {"type": "integer"},
                 "prior_verified_claim": {"type": ["string", "null"]},
                 "mode": {"type": "string", "enum": ["strict", "passive"]},
+                "workspace_root": {"type": ["string", "null"]},
             },
             "required": ["user_message", "assistant_output"],
         },
@@ -139,9 +141,11 @@ class ComplianceMCPServer:
         self,
         mode: EnforcementMode = EnforcementMode.STRICT,
         audit_log_path: str | Path | None = None,
+        workspace_root: str | Path | None = None,
     ) -> None:
         self.mode = mode
         self.audit_log_path = Path(audit_log_path) if audit_log_path else None
+        self.workspace_root = Path(workspace_root) if workspace_root else None
 
     def _call_verify_turn(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if "user_message" not in arguments or "assistant_output" not in arguments:
@@ -149,7 +153,12 @@ class ComplianceMCPServer:
 
         raw_mode = arguments.get("mode", self.mode.value)
         active_mode = EnforcementMode(str(raw_mode))
-        verifier = ComplianceVerifier(mode=active_mode, audit_log_path=self.audit_log_path)
+        ws = arguments.get("workspace_root") or self.workspace_root
+        verifier = ComplianceVerifier(
+            mode=active_mode,
+            gates=strict_repo_gates(ws) if ws else None,
+            audit_log_path=self.audit_log_path,
+        )
         turn = TurnInput.from_dict(arguments)
         event = verifier.evaluate(turn)
         return {

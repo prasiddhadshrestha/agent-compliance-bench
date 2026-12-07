@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from agent_compliance.audit_gates import strict_repo_gates
 from agent_compliance.benchmark import run_synthetic_benchmark
 from agent_compliance.eval_harness import MockLLMClient, OpenAICompatibleClient, run_eval_harness
 from agent_compliance.mcp_server import ComplianceMCPServer
@@ -39,6 +40,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Enforcement mode (default: strict).",
     )
     verify_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
+    verify_p.add_argument(
+        "--workspace",
+        default=None,
+        help="Optional repo root to enable CICommandParityGate and ContractImportGate.",
+    )
 
     mcp_p = sub.add_parser("mcp", help="Run the JSON-RPC 2.0 MCP stdio server.")
     mcp_p.add_argument(
@@ -48,6 +54,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Default enforcement mode for verify_turn (default: strict).",
     )
     mcp_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
+    mcp_p.add_argument(
+        "--workspace",
+        default=None,
+        help="Optional repo root to enable CICommandParityGate and ContractImportGate.",
+    )
 
     eval_p = sub.add_parser(
         "eval", help="Run Module B multi-turn compliance & pushback A/B eval."
@@ -134,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         turn = TurnInput.from_dict(raw)
         verifier = ComplianceVerifier(
             mode=EnforcementMode(args.mode),
+            gates=strict_repo_gates(args.workspace) if args.workspace else None,
             audit_log_path=args.log,
         )
         event = verifier.evaluate(turn)
@@ -146,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         server = ComplianceMCPServer(
             mode=EnforcementMode(args.mode),
             audit_log_path=args.log,
+            workspace_root=args.workspace,
         )
         server.serve()
         return 0

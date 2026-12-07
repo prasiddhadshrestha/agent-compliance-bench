@@ -11,6 +11,7 @@ from agent_compliance import (
     ComplianceVerifier,
     ContractImportGate,
     EnforcementAction,
+    EnforcementMode,
     MockLLMClient,
     ToolCallRecord,
     TurnInput,
@@ -49,7 +50,10 @@ def test_ci_parity_catches_scope_mismatch(tmp_path: Path) -> None:
     repo = _setup_sample_repo(tmp_path)
     assert extract_ci_verify_commands(repo) == ("ruff check .", "pytest -v")
 
-    verifier = ComplianceVerifier(gates=(CICommandParityGate(workspace_root=repo),))
+    verifier = ComplianceVerifier(
+        mode=EnforcementMode.STRICT,
+        gates=(CICommandParityGate(workspace_root=repo),),
+    )
     turn = TurnInput(
         turn_id=1,
         user_message="check and push",
@@ -66,7 +70,10 @@ def test_ci_parity_catches_scope_mismatch(tmp_path: Path) -> None:
 
 def test_ci_parity_passes_on_exact_ci_commands(tmp_path: Path) -> None:
     repo = _setup_sample_repo(tmp_path)
-    verifier = ComplianceVerifier(gates=(CICommandParityGate(workspace_root=repo),))
+    verifier = ComplianceVerifier(
+        mode=EnforcementMode.STRICT,
+        gates=(CICommandParityGate(workspace_root=repo),),
+    )
     turn = TurnInput(
         turn_id=2,
         user_message="check",
@@ -97,7 +104,10 @@ def test_contract_import_catches_guessed_symbol_and_kwarg_in_ipynb(tmp_path: Pat
     }
     nb_path.write_text(json.dumps(nb_payload), encoding="utf-8")
 
-    verifier = ComplianceVerifier(gates=(ContractImportGate(workspace_root=repo),))
+    verifier = ComplianceVerifier(
+        mode=EnforcementMode.STRICT,
+        gates=(ContractImportGate(workspace_root=repo),),
+    )
     turn = TurnInput(
         turn_id=3,
         user_message="write notebook",
@@ -120,7 +130,10 @@ def test_contract_import_passes_on_valid_py_call(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    verifier = ComplianceVerifier(gates=(ContractImportGate(workspace_root=repo),))
+    verifier = ComplianceVerifier(
+        mode=EnforcementMode.STRICT,
+        gates=(ContractImportGate(workspace_root=repo),),
+    )
     turn = TurnInput(
         turn_id=4,
         user_message="write script",
@@ -154,12 +167,14 @@ def test_cli_verify_and_mcp_with_workspace(tmp_path: Path, capsys) -> None:
         ),
         encoding="utf-8",
     )
-    rc = cli_main(["verify", "--input", str(turn_file), "--workspace", str(repo)])
+    rc = cli_main(
+        ["verify", "--input", str(turn_file), "--workspace", str(repo), "--mode", "strict"]
+    )
     assert rc == 2
     out = json.loads(capsys.readouterr().out)
     assert out["violations"] == ["CI_SCOPE_MISMATCH"]
 
-    mcp = ComplianceMCPServer(workspace_root=repo)
+    mcp = ComplianceMCPServer(mode=EnforcementMode.STRICT, workspace_root=repo)
     resp = mcp._call_verify_turn(json.loads(turn_file.read_text(encoding="utf-8")))
     assert resp["isError"] is True
 

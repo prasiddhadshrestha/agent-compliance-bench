@@ -139,7 +139,7 @@ class ComplianceMCPServer:
 
     def __init__(
         self,
-        mode: EnforcementMode = EnforcementMode.STRICT,
+        mode: EnforcementMode = EnforcementMode.PASSIVE,
         audit_log_path: str | Path | None = None,
         workspace_root: str | Path | None = None,
     ) -> None:

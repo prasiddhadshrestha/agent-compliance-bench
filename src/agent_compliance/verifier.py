@@ -12,6 +12,7 @@ from agent_compliance.schemas import (
     TurnAuditEvent,
     TurnInput,
     Violation,
+    with_normalized_call_ids,
 )
 
 
@@ -20,7 +21,7 @@ class ComplianceVerifier:
 
     def __init__(
         self,
-        mode: EnforcementMode = EnforcementMode.STRICT,
+        mode: EnforcementMode = EnforcementMode.PASSIVE,
         gates: Sequence[ComplianceGate] | None = None,
         audit_log_path: str | Path | None = None,
     ) -> None:
@@ -30,40 +31,49 @@ class ComplianceVerifier:
 
     def evaluate(self, turn: TurnInput) -> TurnAuditEvent:
         """Run all configured gates on a turn and emit a TurnAuditEvent."""
+        norm_turn = with_normalized_call_ids(turn)
         claims: list[str] = []
         violations: list[Violation] = []
+        warnings: list[Violation] = []
 
         for gate in self.gates:
-            result = gate.evaluate(turn)
+            result = gate.evaluate(norm_turn)
             for claim in result.claims:
                 if claim not in claims:
                     claims.append(claim)
             violations.extend(result.violations)
+            warnings.extend(result.warnings)
 
-        if not violations:
-            action = EnforcementAction.PASS
-        elif self.mode == EnforcementMode.STRICT:
-            action = EnforcementAction.BLOCK_AND_RETRY
-        else:
+        if violations:
+            action = (
+                EnforcementAction.BLOCK_AND_RETRY
+                if self.mode == EnforcementMode.STRICT
+                else EnforcementAction.WARN
+            )
+        elif warnings:
             action = EnforcementAction.WARN
+        else:
+            action = EnforcementAction.PASS
 
         exit_codes = tuple(
             call.exit_code
-            for call in turn.tool_calls
+            for call in norm_turn.tool_calls
             if is_shell_call(call) and call.exit_code is not None
         )
 
         event = TurnAuditEvent(
-            turn_id=turn.turn_id,
-            context_tokens=turn.context_tokens,
-            rule_tokens=turn.rule_tokens,
-            tool_calls=tuple(call.tool_name for call in turn.tool_calls),
+            turn_id=norm_turn.turn_id,
+            context_tokens=norm_turn.context_tokens,
+            rule_tokens=norm_turn.rule_tokens,
+            tool_calls=tuple(call.tool_name for call in norm_turn.tool_calls),
             exit_codes=exit_codes,
-            files_read=tuple(extract_read_paths(turn)),
+            files_read=tuple(extract_read_paths(norm_turn)),
             claims_detected=tuple(claims),
             violations=tuple(v.code for v in violations),
             enforcement_action=action,
             violation_details=tuple(violations),
+            warnings=tuple(w.code for w in warnings),
+            warning_details=tuple(warnings),
         )
 
         if self.audit_log_path is not None:

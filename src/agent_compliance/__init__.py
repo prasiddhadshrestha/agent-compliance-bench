@@ -20,12 +20,15 @@ from agent_compliance.eval_harness import (
 )
 from agent_compliance.mcp_server import ComplianceMCPServer, summarize_audit_log
 from agent_compliance.schemas import (
+    ClaimReference,
+    ClaimRevision,
     EnforcementAction,
     EnforcementMode,
     ToolCallRecord,
     TurnAuditEvent,
     TurnInput,
     Violation,
+    with_normalized_call_ids,
 )
 from agent_compliance.verifier import ComplianceVerifier
 
@@ -34,6 +37,8 @@ __all__ = [
     "CICommandParityGate",
     "CaseResult",
     "ChatClient",
+    "ClaimReference",
+    "ClaimRevision",
     "ComplianceMCPServer",
     "ComplianceVerifier",
     "ContractImportGate",
@@ -55,4 +60,5 @@ __all__ = [
     "run_synthetic_benchmark",
     "strict_repo_gates",
     "summarize_audit_log",
+    "with_normalized_call_ids",
 ]

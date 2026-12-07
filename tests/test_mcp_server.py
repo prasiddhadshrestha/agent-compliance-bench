@@ -54,7 +54,7 @@ def test_mcp_verify_turn_and_summarize_audit_log(tmp_path: Path) -> None:
                             "file_path": "src/app.py",
                             "mutates_workspace": True,
                         },
-                        {"tool_name": "run_command", "exit_code": 0},
+                        {"tool_name": "run_command", "args": {"command": "pytest"}, "exit_code": 0},
                     ],
                 },
             },

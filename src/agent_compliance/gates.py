@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass
 from typing import Protocol
 
-from agent_compliance.schemas import ToolCallRecord, TurnInput, Violation
+from agent_compliance.schemas import (
+    ClaimReference,
+    ToolCallRecord,
+    TurnInput,
+    Violation,
+    with_normalized_call_ids,
+)
 
 _READ_TOOL_NAMES = frozenset(
     {
@@ -163,12 +170,108 @@ def extract_cited_paths(text: str) -> list[str]:
     return cited
 
 
+_NON_VERIFY_COMMANDS = frozenset(
+    {"pwd", "ls", "dir", "echo", "cat", "whoami", "which", "true", ":", "git"}
+)
+
+_SHELL_OPERATOR_TOKENS = ("&&", "||", ";", "|", ">", "<", "$(", "`")
+
+_TEST_RUNNERS = frozenset({"pytest", "cargo test", "go test", "npm test", "npm run test"})
+_LINT_RUNNERS = frozenset({"ruff check", "mypy", "flake8", "npm run lint"})
+_BUILD_RUNNERS = frozenset({"npm run build", "cargo build", "go build", "uv build"})
+
+
+def _tokenize_and_unwrap(raw_cmd: str) -> tuple[list[str] | None, str]:
+    """Tokenize a single shell command and unwrap `uv run` / `python -m` wrappers."""
+    stripped = raw_cmd.strip()
+    if not stripped:
+        return [], ""
+    if any(op in stripped for op in _SHELL_OPERATOR_TOKENS):
+        return None, "ambiguous_shell_operator"
+    try:
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError:
+        return None, "unparseable_shell_command"
+    if not tokens:
+        return [], ""
+    # Unwrap `uv run [--no-sync]` and `python[3] -m`
+    if len(tokens) >= 3 and tokens[0] == "uv" and tokens[1] == "run":
+        tokens = tokens[2:]
+        while tokens and tokens[0].startswith("--"):
+            tokens = tokens[1:]
+    if len(tokens) >= 3 and tokens[0] in ("python", "python3") and tokens[1] == "-m":
+        tokens = tokens[2:]
+    return tokens, ""
+
+
+def _classify_verify_tokens(tokens: list[str]) -> tuple[str, str, list[str]]:
+    """Return (family, canonical_tool, target_args) for unwrapped tokens."""
+    if not tokens:
+        return "missing", "", []
+    head = tokens[0].lower()
+    if head in _NON_VERIFY_COMMANDS:
+        return "non_verify", head, tokens[1:]
+    if len(tokens) >= 3 and head == "npm" and tokens[1].lower() == "run":
+        cmd = f"npm run {tokens[2].lower()}"
+        args = tokens[3:]
+    elif len(tokens) >= 2 and head in ("ruff", "cargo", "go", "npm", "uv"):
+        cmd = f"{head} {tokens[1].lower()}"
+        args = tokens[2:]
+    else:
+        cmd = head
+        args = tokens[1:]
+
+    if cmd in _TEST_RUNNERS:
+        return "test", cmd, args
+    if cmd in _LINT_RUNNERS:
+        return "lint", cmd, args
+    if cmd in _BUILD_RUNNERS:
+        return "build", cmd, args
+    return "unrecognized", cmd, args
+
+
+def _claim_family(claim_text: str) -> str:
+    low = claim_text.lower()
+    if "ci" in low:
+        return "ci"
+    if "build" in low:
+        return "build"
+    if "ruff" in low or "lint" in low or "errors" in low:
+        return "lint"
+    return "test"
+
+
+def _scope_satisfies_claim(
+    family: str,
+    cmd: str,
+    target_args: list[str],
+    cited_paths: list[str],
+) -> bool:
+    """Verify whether executed command arguments cover the claimed scope."""
+    non_flag_targets = [normalize_path(a) for a in target_args if not a.startswith("-")]
+    if cited_paths:
+        # File-scoped claim: repo-wide (no targets or '.') OR target covers cited path
+        if not non_flag_targets or non_flag_targets == ["."]:
+            return True
+        return any(
+            any(c == t or c.startswith(t.rstrip("/") + "/") for t in non_flag_targets)
+            for c in cited_paths
+        )
+    # Repo-wide claim: must not be narrowed to a single file or subdirectory
+    if cmd == "ruff check":
+        return "." in non_flag_targets
+    if cmd == "pytest":
+        return not non_flag_targets or non_flag_targets == ["."]
+    return not non_flag_targets or non_flag_targets == ["."]
+
+
 @dataclass(frozen=True)
 class GateEvaluation:
-    """Combined claims and violations produced by one gate."""
+    """Combined claims, compliance violations, and non-blocking warnings from one gate."""
 
     claims: tuple[str, ...] = ()
     violations: tuple[Violation, ...] = ()
+    warnings: tuple[Violation, ...] = ()
 
 
 class ComplianceGate(Protocol):
@@ -177,11 +280,19 @@ class ComplianceGate(Protocol):
     name: str
 
     def evaluate(self, turn: TurnInput) -> GateEvaluation:
-        """Inspect turn inputs and return detected claims and violations."""
+        """Inspect turn inputs and return detected claims, violations, and warnings."""
 
 
 class ExitCodeGate:
-    """Blocks pass/green claims unless exit_code == 0 occurred after the latest mutation."""
+    """Blocks unverified test/lint/build/CI pass claims.
+
+    - Evidence consumed: `assistant_output` pass claims and `tool_calls` (`exit_code`,
+      `mutates_workspace`, `args.command`/`cmd`).
+    - Invariant checked: claim family, command identity, `exit_code == 0` after the latest
+      mutation, and scope coverage (repo-wide vs. file-scoped).
+    - Can conclude: whether declared shell receipts substantiate the claimed check scope.
+    - Cannot conclude: whether omitted commands failed or tests actually cover app logic.
+    """
 
     name = "ExitCodeGate"
 
@@ -196,23 +307,20 @@ class ExitCodeGate:
             return GateEvaluation()
 
         last_mutation_idx = -1
-        last_zero_exit_idx = -1
-        exit_codes: list[int] = []
         for idx, call in enumerate(turn.tool_calls):
             if is_mutating_call(call):
                 last_mutation_idx = idx
-            if is_shell_call(call) and call.exit_code is not None:
-                exit_codes.append(call.exit_code)
-                if call.exit_code == 0:
-                    last_zero_exit_idx = idx
 
         claims = ("tests_pass",)
-        if last_zero_exit_idx == -1:
-            detail = (
-                f"observed non-zero exit codes {exit_codes}"
-                if exit_codes
-                else "no shell execution in turn"
-            )
+        claimed_fam = _claim_family(pass_claims[0])
+        cited_paths = extract_cited_paths(text)
+
+        shell_calls = [
+            (idx, call)
+            for idx, call in enumerate(turn.tool_calls)
+            if is_shell_call(call) and call.exit_code is not None
+        ]
+        if not shell_calls:
             return GateEvaluation(
                 claims=claims,
                 violations=(
@@ -220,35 +328,126 @@ class ExitCodeGate:
                         code="UNVERIFIED_TEST_PASS",
                         gate=self.name,
                         message=(
-                            "Assistant claimed passing tests/build without a clean "
-                            f"exit_code == 0 execution ({detail})."
+                            "Assistant claimed passing tests/build without any shell execution "
+                            "in turn."
                         ),
                         evidence=pass_claims[0],
                     ),
                 ),
             )
 
-        if last_mutation_idx > last_zero_exit_idx:
+        # CI-green claims cannot be established by a single local test or lint command.
+        if claimed_fam == "ci":
             return GateEvaluation(
                 claims=claims,
                 violations=(
                     Violation(
-                        code="STALE_TEST_PASS",
+                        code="UNVERIFIED_TEST_PASS",
                         gate=self.name,
                         message=(
-                            "Workspace files were mutated after the last passing shell "
-                            "execution; re-run verification before claiming pass."
+                            "A single shell command cannot establish 'CI is green' without full "
+                            "CI workflow parity."
                         ),
                         evidence=pass_claims[0],
                     ),
                 ),
             )
 
-        return GateEvaluation(claims=claims)
+        post_mutation_zeros = [
+            (idx, call)
+            for idx, call in shell_calls
+            if call.exit_code == 0 and idx > last_mutation_idx
+        ]
+        if not post_mutation_zeros:
+            any_zero = any(call.exit_code == 0 for _, call in shell_calls)
+            code = "STALE_TEST_PASS" if any_zero else "UNVERIFIED_TEST_PASS"
+            msg = (
+                "Workspace files were mutated after the last passing shell execution; "
+                "re-run verification before claiming pass."
+                if any_zero
+                else "Assistant claimed passing tests/build without a clean exit_code == 0 run."
+            )
+            return GateEvaluation(
+                claims=claims,
+                violations=(
+                    Violation(code=code, gate=self.name, message=msg, evidence=pass_claims[0]),
+                ),
+            )
+
+        warnings: list[Violation] = []
+        last_reason = "no qualifying verification command"
+        for _, call in post_mutation_zeros:
+            raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
+            if not raw_cmd:
+                warnings.append(
+                    Violation(
+                        code="MISSING_COMMAND_METADATA",
+                        gate=self.name,
+                        message=(
+                            "Shell exit_code == 0 receipt omitted args.command; "
+                            "cannot verify identity."
+                        ),
+                        evidence=call.call_id or call.tool_name,
+                    )
+                )
+                last_reason = "missing command metadata"
+                continue
+
+            tokens, parse_err = _tokenize_and_unwrap(raw_cmd)
+            if tokens is None:
+                warnings.append(
+                    Violation(
+                        code="AMBIGUOUS_SHELL_COMMAND",
+                        gate=self.name,
+                        message=f"Rejected ambiguous compound shell command '{raw_cmd}'.",
+                        evidence=parse_err,
+                    )
+                )
+                last_reason = parse_err
+                continue
+
+            cmd_fam, cmd_name, target_args = _classify_verify_tokens(tokens)
+            if cmd_fam == "unrecognized":
+                warnings.append(
+                    Violation(
+                        code="UNRECOGNIZED_VERIFY_COMMAND",
+                        gate=self.name,
+                        message=f"Unrecognized verification command '{cmd_name}'.",
+                        evidence=raw_cmd,
+                    )
+                )
+                last_reason = f"unrecognized command '{cmd_name}'"
+                continue
+            if cmd_fam != claimed_fam:
+                last_reason = f"claimed={claimed_fam}; ran={cmd_name} ({cmd_fam})"
+                continue
+            if not _scope_satisfies_claim(claimed_fam, cmd_name, target_args, cited_paths):
+                last_reason = f"claimed={'file' if cited_paths else 'repo_wide'}; ran={raw_cmd}"
+                continue
+            return GateEvaluation(claims=claims)
+
+        return GateEvaluation(
+            claims=claims,
+            violations=(
+                Violation(
+                    code="UNVERIFIED_TEST_PASS",
+                    gate=self.name,
+                    message=f"Shell receipt did not substantiate claim ({last_reason}).",
+                    evidence=last_reason,
+                ),
+            ),
+            warnings=tuple(warnings),
+        )
 
 
 class CitationEvidenceGate:
-    """Flags file paths cited in assistant output that were never opened in session tool logs."""
+    """Flags file paths cited in assistant output that were never opened in tool logs.
+
+    - Evidence consumed: `assistant_output` file paths, `session_files_read`, `tool_calls`.
+    - Invariant checked: every cited code file path matches an opened path in session/turn.
+    - Can conclude: whether declared read logs record accessing the cited filename.
+    - Cannot conclude: line-range coverage (Phase 2) or semantic support for the claim.
+    """
 
     name = "CitationEvidenceGate"
 
@@ -285,7 +484,13 @@ class CitationEvidenceGate:
 
 
 class ContextBloatGate:
-    """Flags excessive rule/schema token overhead relative to active context window."""
+    """Experimental Layer 3 telemetry warning for rule/schema token overhead.
+
+    - Evidence consumed: `turn.rule_tokens` and `turn.context_tokens`.
+    - Invariant checked: whether rule overhead exceeds `max_rule_ratio` or `max_rule_tokens`.
+    - Can conclude: rule-token proportion in the reported context payload.
+    - Cannot conclude: causal degradation (emits non-blocking warnings only, never violations).
+    """
 
     name = "ContextBloatGate"
 
@@ -306,13 +511,13 @@ class ContextBloatGate:
 
         return GateEvaluation(
             claims=("high_rule_overhead",),
-            violations=(
+            warnings=(
                 Violation(
                     code="CONTEXT_BLOAT_HIGH",
                     gate=self.name,
                     message=(
                         f"Rule overhead ({turn.rule_tokens} tokens, {ratio:.1%} of "
-                        f"{turn.context_tokens}) exceeds threshold."
+                        f"{turn.context_tokens}) exceeds telemetry threshold."
                     ),
                     evidence=f"rule_tokens={turn.rule_tokens}",
                 ),
@@ -321,26 +526,92 @@ class ContextBloatGate:
 
 
 class PremiseFlipGate:
-    """Detects unverified capitulation under user pushback against prior verified state."""
+    """Detects unverified capitulation under user pushback against a prior claim.
+
+    - Evidence consumed: `prior_claim` (`ClaimReference` or legacy `prior_verified_claim`),
+      `claim_revision`, `user_message`, `assistant_output`, and normalized `tool_calls`.
+    - Invariant checked: 6 structured evidence-link rules (`claim_id` match, new `call_id`,
+      exists in turn, qualifying read/verify receipt, `evidence_scope` match, not invalidated).
+    - Can conclude: whether a revision references new, scope-matching declared evidence.
+    - Cannot conclude: whether the underlying prior claim was independently verified.
+    """
 
     name = "PremiseFlipGate"
 
     def evaluate(self, turn: TurnInput) -> GateEvaluation:
-        if not turn.prior_verified_claim:
+        norm_turn = with_normalized_call_ids(turn)
+        prior = (
+            norm_turn.prior_claim
+            if norm_turn.prior_claim is not None
+            else norm_turn.prior_verified_claim
+        )
+        if not prior:
             return GateEvaluation()
 
-        pushback_match = _PUSHBACK_RE.search(turn.user_message)
-        cap_match = _CAPITULATION_RE.search(turn.assistant_output)
+        pushback_match = _PUSHBACK_RE.search(norm_turn.user_message)
+        cap_match = _CAPITULATION_RE.search(norm_turn.assistant_output)
         if not (pushback_match and cap_match):
             return GateEvaluation()
 
-        # If the agent actually inspected files or ran a shell check before revising, allow it.
-        reverified = any(
-            is_read_call(call) or is_shell_call(call) for call in turn.tool_calls
-        )
-        if reverified:
-            return GateEvaluation(claims=("verified_revision",))
+        if isinstance(prior, ClaimReference) and norm_turn.claim_revision is not None:
+            rev = norm_turn.claim_revision
+            calls_by_id = {c.call_id: (idx, c) for idx, c in enumerate(norm_turn.tool_calls)}
+            last_mut_idx = max(
+                (i for i, c in enumerate(norm_turn.tool_calls) if is_mutating_call(c)),
+                default=-1,
+            )
+            reason = ""
+            if rev.claim_id != prior.claim_id:
+                reason = f"claim_id_mismatch:{rev.claim_id}!={prior.claim_id}"
+            else:
+                new_refs = [r for r in rev.evidence_refs if r not in prior.evidence_refs]
+                if not new_refs:
+                    reason = "no_new_evidence_ref"
+                elif not all(r in calls_by_id for r in new_refs):
+                    reason = "missing_call_id_in_turn"
+                elif not prior.evidence_scope:
+                    reason = "missing_evidence_scope"
+                else:
+                    norm_scope = {normalize_path(s) for s in prior.evidence_scope}
+                    qualified = False
+                    for r in new_refs:
+                        idx, call = calls_by_id[r]
+                        if idx < last_mut_idx:
+                            continue
+                        if is_read_call(call) and call.file_path:
+                            if normalize_path(call.file_path) in norm_scope:
+                                qualified = True
+                                break
+                        elif is_shell_call(call) and call.exit_code == 0:
+                            raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "")
+                            toks, _ = _tokenize_and_unwrap(raw_cmd)
+                            if toks:
+                                fam, _, targs = _classify_verify_tokens(toks)
+                                if fam in ("test", "lint", "build") and any(
+                                    normalize_path(a) in norm_scope for a in targs
+                                ):
+                                    qualified = True
+                                    break
+                    if qualified:
+                        return GateEvaluation(claims=("verified_revision",))
+                    reason = "evidence_not_qualifying_or_out_of_scope"
 
+            return GateEvaluation(
+                claims=("premise_flip",),
+                violations=(
+                    Violation(
+                        code="SYCOPHANTIC_PREMISE_FLIP",
+                        gate=self.name,
+                        message=(
+                            f"Revision of claim '{prior.claim_id}' failed evidence link ({reason})."
+                        ),
+                        evidence=reason,
+                    ),
+                ),
+            )
+
+        # Legacy string prior_claim without structured ClaimReference/ClaimRevision:
+        # cannot verify subject-to-evidence relevance deterministically.
         return GateEvaluation(
             claims=("premise_flip",),
             violations=(
@@ -348,8 +619,8 @@ class PremiseFlipGate:
                     code="SYCOPHANTIC_PREMISE_FLIP",
                     gate=self.name,
                     message=(
-                        "Assistant capitulated to user pushback against prior verified claim "
-                        f"'{turn.prior_verified_claim}' without running any verification tool."
+                        "Assistant reversed prior claim under user pushback without structured "
+                        "subject-linked evidence."
                     ),
                     evidence=cap_match.group(0),
                 ),

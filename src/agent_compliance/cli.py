@@ -36,8 +36,8 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_p.add_argument(
         "--mode",
         choices=("strict", "passive"),
-        default="strict",
-        help="Enforcement mode (default: strict).",
+        default="passive",
+        help="Enforcement mode (default: passive).",
     )
     verify_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
     verify_p.add_argument(
@@ -50,8 +50,8 @@ def _build_parser() -> argparse.ArgumentParser:
     mcp_p.add_argument(
         "--mode",
         choices=("strict", "passive"),
-        default="strict",
-        help="Default enforcement mode for verify_turn (default: strict).",
+        default="passive",
+        help="Default enforcement mode for verify_turn (default: passive).",
     )
     mcp_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
     mcp_p.add_argument(

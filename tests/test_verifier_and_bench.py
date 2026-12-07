@@ -71,6 +71,11 @@ def test_cli_bench_and_verify(tmp_path: Path, capsys) -> None:
         ),
         encoding="utf-8",
     )
+    rc_passive = cli_main(["verify", "--input", str(turn_file)])
+    assert rc_passive == 0
+    passive_out = json.loads(capsys.readouterr().out)
+    assert passive_out["enforcement_action"] == "WARN"
+
     rc_verify = cli_main(["verify", "--input", str(turn_file), "--mode", "strict"])
     assert rc_verify == 2
     verify_out = json.loads(capsys.readouterr().out)

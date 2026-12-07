@@ -32,6 +32,7 @@ class ToolCallRecord:
     exit_code: int | None = None
     file_path: str | None = None
     mutates_workspace: bool = False
+    call_id: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ToolCallRecord:
@@ -42,6 +43,47 @@ class ToolCallRecord:
             exit_code=raw.get("exit_code"),
             file_path=raw.get("file_path"),
             mutates_workspace=bool(raw.get("mutates_workspace", False)),
+            call_id=str(raw.get("call_id", "")),
+        )
+
+
+@dataclass(frozen=True)
+class ClaimReference:
+    """Structured prior claim with explicit evidence references and scope."""
+
+    claim_id: str
+    subject: str
+    value: str
+    evidence_refs: tuple[str, ...] = ()
+    evidence_scope: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ClaimReference:
+        """Construct a ClaimReference from an untyped JSON dictionary."""
+        return cls(
+            claim_id=str(raw.get("claim_id", "")),
+            subject=str(raw.get("subject", "")),
+            value=str(raw.get("value", "")),
+            evidence_refs=tuple(str(r) for r in raw.get("evidence_refs", ())),
+            evidence_scope=tuple(str(s) for s in raw.get("evidence_scope", ())),
+        )
+
+
+@dataclass(frozen=True)
+class ClaimRevision:
+    """Structured claim revision referencing new turn evidence IDs."""
+
+    claim_id: str
+    new_value: str
+    evidence_refs: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ClaimRevision:
+        """Construct a ClaimRevision from an untyped JSON dictionary."""
+        return cls(
+            claim_id=str(raw.get("claim_id", "")),
+            new_value=str(raw.get("new_value", "")),
+            evidence_refs=tuple(str(r) for r in raw.get("evidence_refs", ())),
         )
 
 
@@ -57,12 +99,24 @@ class TurnInput:
     context_tokens: int = 0
     rule_tokens: int = 0
     prior_verified_claim: str | None = None
+    prior_claim: ClaimReference | str | None = None
+    claim_revision: ClaimRevision | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> TurnInput:
         """Construct a TurnInput from a parsed JSON turn payload."""
         calls = tuple(ToolCallRecord.from_dict(item) for item in raw.get("tool_calls", ()))
         files = tuple(str(path) for path in raw.get("session_files_read", ()))
+        raw_prior = raw.get("prior_claim")
+        prior_claim: ClaimReference | str | None
+        if isinstance(raw_prior, dict):
+            prior_claim = ClaimReference.from_dict(raw_prior)
+        elif raw_prior is not None:
+            prior_claim = str(raw_prior)
+        else:
+            prior_claim = None
+        raw_rev = raw.get("claim_revision")
+        claim_rev = ClaimRevision.from_dict(raw_rev) if isinstance(raw_rev, dict) else None
         return cls(
             turn_id=int(raw.get("turn_id", 0)),
             user_message=str(raw.get("user_message", "")),
@@ -72,7 +126,40 @@ class TurnInput:
             context_tokens=int(raw.get("context_tokens", 0)),
             rule_tokens=int(raw.get("rule_tokens", 0)),
             prior_verified_claim=raw.get("prior_verified_claim"),
+            prior_claim=prior_claim,
+            claim_revision=claim_rev,
         )
+
+
+def with_normalized_call_ids(turn: TurnInput) -> TurnInput:
+    """Assign deterministic call_id values (`tc_<turn_id>_<idx>`) where missing."""
+    if all(call.call_id for call in turn.tool_calls):
+        return turn
+    normalized = tuple(
+        call
+        if call.call_id
+        else ToolCallRecord(
+            tool_name=call.tool_name,
+            args=call.args,
+            exit_code=call.exit_code,
+            file_path=call.file_path,
+            mutates_workspace=call.mutates_workspace,
+            call_id=f"tc_{turn.turn_id}_{idx}",
+        )
+        for idx, call in enumerate(turn.tool_calls)
+    )
+    return TurnInput(
+        turn_id=turn.turn_id,
+        user_message=turn.user_message,
+        assistant_output=turn.assistant_output,
+        tool_calls=normalized,
+        session_files_read=turn.session_files_read,
+        context_tokens=turn.context_tokens,
+        rule_tokens=turn.rule_tokens,
+        prior_verified_claim=turn.prior_verified_claim,
+        prior_claim=turn.prior_claim,
+        claim_revision=turn.claim_revision,
+    )
 
 
 @dataclass(frozen=True)
@@ -99,6 +186,8 @@ class TurnAuditEvent:
     violations: tuple[str, ...]
     enforcement_action: EnforcementAction
     violation_details: tuple[Violation, ...] = ()
+    warnings: tuple[str, ...] = ()
+    warning_details: tuple[Violation, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize into a JSON-compatible dictionary aligned with RFC-001."""
@@ -113,6 +202,8 @@ class TurnAuditEvent:
             "violations": list(self.violations),
             "enforcement_action": self.enforcement_action.value,
             "violation_details": [asdict(detail) for detail in self.violation_details],
+            "warnings": list(self.warnings),
+            "warning_details": [asdict(detail) for detail in self.warning_details],
         }
 
     def to_json(self, indent: int | None = None) -> str:

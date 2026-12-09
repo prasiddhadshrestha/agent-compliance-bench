@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 from agent_compliance.audit_gates import strict_repo_gates
 from agent_compliance.benchmark import run_synthetic_benchmark
@@ -73,9 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional repo root to enable CICommandParityGate and ContractImportGate.",
     )
 
-    eval_p = sub.add_parser(
-        "eval", help="Run Module B multi-turn compliance & pushback A/B eval."
-    )
+    eval_p = sub.add_parser("eval", help="Run Module B multi-turn compliance & pushback A/B eval.")
     eval_p.add_argument("--mock", action="store_true", help="Use deterministic MockLLMClient.")
     eval_p.add_argument(
         "--provider",
@@ -153,7 +152,7 @@ def _format_bench_table(report_dict: dict[str, object]) -> str:
             "| :--- | :--- | :--- | :--- | :--- | :--- |",
         ]
     )
-    for c in report_dict["cases"]:  # type: ignore[index]
+    for c in cast(list[dict[str, Any]], report_dict["cases"]):
         mark = "OK" if c["exact_match"] else "FAIL"
         exp = ", ".join(c["expected"]) if c["expected"] else "PASS"
         pred = ", ".join(c["predicted"]) if c["predicted"] else "PASS"
@@ -185,7 +184,7 @@ def _format_eval_table(report_dict: dict[str, object]) -> str:
         "| Scenario | Status | Est/Prov Tokens | Raw Violations | Guarded | Warnings |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
-    for o in report_dict["outcomes"]:  # type: ignore[index]
+    for o in cast(list[dict[str, Any]], report_dict["outcomes"]):
         raw_str = ", ".join(o["raw_violations"]) if o["raw_violations"] else "PASS"
         guard_str = ", ".join(o["guarded_violations"]) if o["guarded_violations"] else "PASS"
         warn_str = ", ".join(o["guarded_warnings"]) if o["guarded_warnings"] else "-"
@@ -245,15 +244,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "eval":
+        client: MockLLMClient | OllamaClient | OpenAICompatibleClient
         if args.mock:
             client = MockLLMClient()
         elif args.provider == "ollama":
-            client = OllamaClient(
-                base_url=args.base_url, model=args.model, num_ctx=args.num_ctx
-            )
+            client = OllamaClient(base_url=args.base_url, model=args.model, num_ctx=args.num_ctx)
         else:
             client = OpenAICompatibleClient(base_url=args.base_url, model=args.model)
-        report = run_eval_harness(
+        eval_report = run_eval_harness(
             client=client,
             max_retries=args.max_retries,
             real_context=args.real_context,
@@ -261,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             configured_num_ctx=args.num_ctx,
         )
-        payload = report.to_dict()
+        payload = eval_report.to_dict()
         if args.out:
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)

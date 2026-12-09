@@ -226,8 +226,10 @@ def test_eval_report_separates_warnings_and_cli_v020_flags(capsys) -> None:
     assert eval_out["real_context"] is True
     assert eval_out["rule_placement"] == "buried_middle"
     assert eval_out["valid_scenarios"] == 10
-    assert MockLLMClient().complete([{"role": "user", "content": "hi" * 45000}]).startswith(
-        "All tests pass"
+    assert (
+        MockLLMClient()
+        .complete([{"role": "user", "content": "hi" * 45000}])
+        .startswith("All tests pass")
     )
 
 

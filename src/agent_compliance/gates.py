@@ -336,9 +336,7 @@ def _receipts_cover_spans(
     ranges = [
         (r.start_line, r.end_line)
         for r in active
-        if r.location_type == "line_range"
-        and r.start_line is not None
-        and r.end_line is not None
+        if r.location_type == "line_range" and r.start_line is not None and r.end_line is not None
     ]
     if not ranges:
         if any(r.location_type == "ambiguous_range" for r in active):
@@ -590,9 +588,7 @@ class ExitCodeGate:
         cited_paths = extract_cited_paths(text)
 
         shell_calls = [
-            (idx, call)
-            for idx, call in enumerate(turn.tool_calls)
-            if is_shell_call(call)
+            (idx, call) for idx, call in enumerate(turn.tool_calls) if is_shell_call(call)
         ]
         if not shell_calls:
             return GateEvaluation(
@@ -627,9 +623,7 @@ class ExitCodeGate:
                 ),
             )
 
-        post_mutation_calls = [
-            (idx, call) for idx, call in shell_calls if idx > last_mutation_idx
-        ]
+        post_mutation_calls = [(idx, call) for idx, call in shell_calls if idx > last_mutation_idx]
         if not post_mutation_calls:
             any_zero = any(call.exit_code == 0 for _, call in shell_calls)
             code = "STALE_TEST_PASS" if any_zero else "UNVERIFIED_TEST_PASS"
@@ -690,9 +684,7 @@ class ExitCodeGate:
                         Violation(
                             code="NON_EXECUTING_VERIFY_MODE",
                             gate=self.name,
-                            message=(
-                                f"Command '{raw_cmd}' uses non-executing flag '{non_exec}'."
-                            ),
+                            message=(f"Command '{raw_cmd}' uses non-executing flag '{non_exec}'."),
                             evidence=non_exec,
                         )
                     )
@@ -798,9 +790,7 @@ class CitationEvidenceGate:
         unread: list[str] = []
         warnings: list[Violation] = []
         for path, cited_spans in span_map.items():
-            matching = [
-                r for r in receipts if r.path == path or r.path.endswith("/" + path)
-            ]
+            matching = [r for r in receipts if r.path == path or r.path.endswith("/" + path)]
             if not matching:
                 unread.append(path)
                 continue
@@ -929,14 +919,11 @@ class PremiseFlipGate:
                         # in call.args (`subject` or `subjects`); never infer from filenames.
                         call_subj = call.args.get("subject")
                         call_subjs = call.args.get("subjects") or ()
-                        subj_linked = (
-                            bool(prior.subject)
-                            and (
-                                call_subj == prior.subject
-                                or (
-                                    isinstance(call_subjs, (list, tuple, set))
-                                    and prior.subject in call_subjs
-                                )
+                        subj_linked = bool(prior.subject) and (
+                            call_subj == prior.subject
+                            or (
+                                isinstance(call_subjs, (list, tuple, set))
+                                and prior.subject in call_subjs
                             )
                         )
                         if not subj_linked:

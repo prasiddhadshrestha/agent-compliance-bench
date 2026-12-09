@@ -25,9 +25,7 @@ def test_strict_vs_passive_and_jsonl_audit_log(tmp_path: Path) -> None:
         ),
     )
 
-    strict_verifier = ComplianceVerifier(
-        mode=EnforcementMode.STRICT, audit_log_path=log_path
-    )
+    strict_verifier = ComplianceVerifier(mode=EnforcementMode.STRICT, audit_log_path=log_path)
     strict_event = strict_verifier.evaluate(turn)
     assert strict_event.enforcement_action == EnforcementAction.BLOCK_AND_RETRY
     assert set(strict_event.violations) == {"UNVERIFIED_TEST_PASS", "UNREAD_FILE_CITATION"}

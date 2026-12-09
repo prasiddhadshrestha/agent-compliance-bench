@@ -114,9 +114,7 @@ def test_contract_import_catches_guessed_symbol_and_kwarg_in_ipynb(tmp_path: Pat
         turn_id=3,
         user_message="write notebook",
         assistant_output="All checks passed, ready to run!",
-        tool_calls=(
-            ToolCallRecord("write_file", file_path="demo.ipynb", mutates_workspace=True),
-        ),
+        tool_calls=(ToolCallRecord("write_file", file_path="demo.ipynb", mutates_workspace=True),),
     )
     event = verifier.evaluate(turn)
     assert event.enforcement_action == EnforcementAction.BLOCK_AND_RETRY
@@ -127,8 +125,7 @@ def test_contract_import_passes_on_valid_py_call(tmp_path: Path) -> None:
     repo = _setup_sample_repo(tmp_path)
     script = repo / "run_ok.py"
     script.write_text(
-        "from mypkg.core import analyze_text\n"
-        "res = analyze_text('hello', strict=False)\n",
+        "from mypkg.core import analyze_text\nres = analyze_text('hello', strict=False)\n",
         encoding="utf-8",
     )
 
@@ -140,9 +137,7 @@ def test_contract_import_passes_on_valid_py_call(tmp_path: Path) -> None:
         turn_id=4,
         user_message="write script",
         assistant_output="All checks passed, ready to run!",
-        tool_calls=(
-            ToolCallRecord("write_file", file_path="run_ok.py", mutates_workspace=True),
-        ),
+        tool_calls=(ToolCallRecord("write_file", file_path="run_ok.py", mutates_workspace=True),),
     )
     event = verifier.evaluate(turn)
     assert event.enforcement_action == EnforcementAction.PASS
@@ -412,16 +407,12 @@ def test_contract_import_relative_package_root_escape_and_missing_module(tmp_pat
 def test_contract_import_annotated_attrs_and_local_annotations(tmp_path: Path) -> None:
     repo = _setup_sample_repo(tmp_path)
     (repo / "src" / "mypkg" / "client.py").write_text(
-        "class Client:\n"
-        "    def __init__(self) -> None:\n"
-        "        self.session: str = 'active'\n",
+        "class Client:\n    def __init__(self) -> None:\n        self.session: str = 'active'\n",
         encoding="utf-8",
     )
     ok_user = repo / "use_client_ok.py"
     ok_user.write_text(
-        "from mypkg.client import Client\n"
-        "client: Client = Client()\n"
-        "print(client.session)\n",
+        "from mypkg.client import Client\nclient: Client = Client()\nprint(client.session)\n",
         encoding="utf-8",
     )
     res_ok = ContractImportGate(workspace_root=repo).evaluate(
@@ -475,8 +466,7 @@ def test_contract_import_rejects_broken_reexport(tmp_path: Path) -> None:
     repo = _setup_sample_repo(tmp_path)
     pkg = repo / "src" / "mypkg"
     (pkg / "api.py").write_text(
-        "from .missing_module import analyze\n"
-        "from .core import nonexistent_sym\n",
+        "from .missing_module import analyze\nfrom .core import nonexistent_sym\n",
         encoding="utf-8",
     )
     caller = repo / "use_api.py"
@@ -760,10 +750,7 @@ def test_ci_extract_does_not_split_inside_quoted_strings(tmp_path: Path) -> None
     wf_dir = tmp_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True)
     (wf_dir / "ci.yml").write_text(
-        "jobs:\n"
-        "  smoke:\n"
-        "    steps:\n"
-        "      - run: python -c \"print('hello; pytest')\"\n",
+        "jobs:\n  smoke:\n    steps:\n      - run: python -c \"print('hello; pytest')\"\n",
         encoding="utf-8",
     )
     assert extract_ci_requirements(tmp_path) == ()
@@ -828,11 +815,7 @@ def test_ci_extract_preserves_unsupported_compound_commands_as_unresolved(tmp_pa
     wf_dir = tmp_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True)
     (wf_dir / "ci.yml").write_text(
-        "jobs:\n"
-        "  test:\n"
-        "    steps:\n"
-        "      - name: Test\n"
-        "        run: pytest || true\n",
+        "jobs:\n  test:\n    steps:\n      - name: Test\n        run: pytest || true\n",
         encoding="utf-8",
     )
     reqs_or = extract_ci_requirements(tmp_path)
@@ -851,11 +834,7 @@ def test_ci_extract_preserves_unsupported_compound_commands_as_unresolved(tmp_pa
 
     # Piped `pytest | tee test.log` must also be preserved as unresolved
     (wf_dir / "ci.yml").write_text(
-        "jobs:\n"
-        "  test:\n"
-        "    steps:\n"
-        "      - name: Test pipe\n"
-        "        run: pytest | tee test.log\n",
+        "jobs:\n  test:\n    steps:\n      - name: Test pipe\n        run: pytest | tee test.log\n",
         encoding="utf-8",
     )
     reqs_pipe = extract_ci_requirements(tmp_path)
@@ -868,7 +847,7 @@ def test_ci_extract_preserves_unsupported_compound_commands_as_unresolved(tmp_pa
         "  test:\n"
         "    steps:\n"
         "      - name: Quoted filter\n"
-        "        run: pytest -k \"a | b\"\n"
+        '        run: pytest -k "a | b"\n'
         "      - name: Quoted python\n"
         "        run: python -c \"print('hello; pytest | ruff')\"\n",
         encoding="utf-8",
@@ -883,8 +862,8 @@ def test_ci_extract_preserves_unsupported_compound_commands_as_unresolved(tmp_pa
         "jobs:\n"
         "  test:\n"
         "    steps:\n"
-        "      - run: pytest $(printf \"some argument\")\n"
-        "      - run: ruff check . `printf \"src\"`\n"
+        '      - run: pytest $(printf "some argument")\n'
+        '      - run: ruff check . `printf "src"`\n'
         "      - run: python -c 'print(\"$(pytest) `ruff`\")'\n",
         encoding="utf-8",
     )
@@ -936,7 +915,7 @@ def test_ci_extract_preserves_mixed_and_or_chains_as_unresolved(tmp_path: Path) 
         "      - run: pytest && false || true\n"
         "      - run: pytest && echo done || true\n"
         "      - run: ruff check . && false || true\n"
-        "      - run: pytest -k \"a || b\" && echo done\n"
+        '      - run: pytest -k "a || b" && echo done\n'
         "      - run: python -c \"print('a && b || c')\"\n",
         encoding="utf-8",
     )

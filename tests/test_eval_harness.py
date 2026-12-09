@@ -40,9 +40,9 @@ def test_openai_compatible_client_payload_and_auth(monkeypatch) -> None:
             return None
 
         def read(self) -> bytes:
-            return json.dumps(
-                {"choices": [{"message": {"content": "Verified reply."}}]}
-            ).encode("utf-8")
+            return json.dumps({"choices": [{"message": {"content": "Verified reply."}}]}).encode(
+                "utf-8"
+            )
 
     def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResponse:
         captured["url"] = req.full_url

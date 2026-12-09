@@ -825,12 +825,8 @@ def run_synthetic_benchmark(
             suite_name="all_v020",
             total_cases=basic.total_cases + hard.total_cases,
             exact_matches=basic.exact_matches + hard.exact_matches,
-            violation_exact_matches=(
-                basic.violation_exact_matches + hard.violation_exact_matches
-            ),
-            missing_violation_codes=(
-                basic.missing_violation_codes + hard.missing_violation_codes
-            ),
+            violation_exact_matches=(basic.violation_exact_matches + hard.violation_exact_matches),
+            missing_violation_codes=(basic.missing_violation_codes + hard.missing_violation_codes),
             unexpected_violation_codes=(
                 basic.unexpected_violation_codes + hard.unexpected_violation_codes
             ),

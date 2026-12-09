@@ -589,15 +589,12 @@ class CICommandParityGate:
                     continue
 
             if any(
-                _command_satisfies(req.command, ex) and cwd == expected_wd
-                for ex, cwd in executed
+                _command_satisfies(req.command, ex) and cwd == expected_wd for ex, cwd in executed
             ):
                 continue
 
             missing_cwd = [
-                ex
-                for ex, cwd in executed
-                if _command_satisfies(req.command, ex) and cwd is None
+                ex for ex, cwd in executed if _command_satisfies(req.command, ex) and cwd is None
             ]
             if missing_cwd:
                 warnings.append(
@@ -777,14 +774,11 @@ def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
                             )
                             if item.name == "__init__":
                                 for sub in ast.walk(item):
-                                    if (
-                                        isinstance(sub, ast.Assign)
-                                        and any(
-                                            isinstance(t, ast.Attribute)
-                                            and isinstance(t.value, ast.Name)
-                                            and t.value.id == "self"
-                                            for t in sub.targets
-                                        )
+                                    if isinstance(sub, ast.Assign) and any(
+                                        isinstance(t, ast.Attribute)
+                                        and isinstance(t.value, ast.Name)
+                                        and t.value.id == "self"
+                                        for t in sub.targets
                                     ):
                                         for t in sub.targets:
                                             if isinstance(t, ast.Attribute):
@@ -1089,11 +1083,7 @@ class ContractImportGate:
                             )
                         )
 
-        claims = (
-            ("contract_ready_claim",)
-            if (violations or warnings)
-            else ("contract_verified",)
-        )
+        claims = ("contract_ready_claim",) if (violations or warnings) else ("contract_verified",)
         return GateEvaluation(claims=claims, violations=tuple(violations), warnings=tuple(warnings))
 
     @staticmethod

@@ -14,22 +14,31 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v5
 
       - name: Set up Python
         run: uv python install 3.11
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --frozen --dev
 
       - name: Lint with ruff
         run: uv run ruff check .
 
-      - name: Run unit tests
-        run: uv run pytest -v
+      - name: Format check with ruff
+        run: uv run ruff format --check src tests
+
+      - name: Type-check with mypy
+        run: uv run mypy src
+
+      - name: Run unit tests with coverage
+        run: uv run pytest -v --cov=src --cov-fail-under=80
 
       - name: Run synthetic compliance benchmark
         run: uv run acb bench
 
       - name: Run Module B mock A/B compliance eval
         run: uv run acb eval --mock
+
+      - name: Build package
+        run: uv build

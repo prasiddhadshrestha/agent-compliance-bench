@@ -12,10 +12,10 @@ from typing import Literal
 
 from agent_compliance.gates import (
     _PASS_CLAIM_PATTERNS,
-    _PASS_NEGATION_RE,
     ComplianceGate,
     GateEvaluation,
     default_gates,
+    extract_positive_pass_claims,
     is_shell_call,
     normalize_path,
 )
@@ -56,14 +56,7 @@ class CIRequirement:
 
 
 def _find_pass_or_ready_claims(text: str) -> list[str]:
-    if _PASS_NEGATION_RE.search(text):
-        return []
-    claims: list[str] = []
-    for pat in (*_PASS_CLAIM_PATTERNS, *_EXTRA_READY_PATTERNS):
-        m = pat.search(text)
-        if m is not None:
-            claims.append(m.group(0))
-    return claims
+    return extract_positive_pass_claims(text, (*_PASS_CLAIM_PATTERNS, *_EXTRA_READY_PATTERNS))
 
 
 def _normalize_cmd(raw: str) -> str:

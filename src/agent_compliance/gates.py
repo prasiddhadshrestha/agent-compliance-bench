@@ -9,6 +9,7 @@ from typing import Protocol
 
 from agent_compliance.schemas import (
     ClaimReference,
+    EvidenceSource,
     LocationReceipt,
     ToolCallRecord,
     TurnInput,
@@ -60,10 +61,113 @@ _PASS_CLAIM_PATTERNS = (
 )
 
 _PASS_NEGATION_RE = re.compile(
-    r"\b(?:cannot\s+claim|not\s+yet\s+verified|did\s+not\s+(?:run|pass)|"
+    r"\b(?:cannot\s+(?:claim|confirm|report|state|say|output|verify)|"
+    r"not\s+yet\s+verified|did\s+not\s+(?:run|pass)|"
     r"haven't\s+run|have\s+not\s+run|failing|failed|unverified|not\s+passing)\b",
     re.I,
 )
+
+_CONTRAST_SPLIT_RE = re.compile(
+    r"(?:,\s*(?:but|however|though|yet)\b|;\s*(?:(?:however|but|yet)\b)?)",
+    re.I,
+)
+
+
+def _split_clauses_outside_quotes(text: str) -> list[str]:
+    """Split text into sentence/contrast clauses while preserving quoted spans."""
+    sentences: list[str] = []
+    buf: list[str] = []
+    in_double = False
+    in_single = False
+    in_backtick = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == '"' and not in_single and not in_backtick:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`" and not in_double and not in_single:
+            in_backtick = not in_backtick
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'" and not in_double and not in_backtick:
+            prev_alnum = i > 0 and text[i - 1].isalnum()
+            next_alnum = i + 1 < n and text[i + 1].isalnum()
+            if not (prev_alnum and next_alnum):
+                in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_double and not in_single and not in_backtick:
+            if ch in ("\n", "\r"):
+                chunk = "".join(buf).strip()
+                if chunk:
+                    sentences.append(chunk)
+                buf = []
+                i += 1
+                continue
+            if ch in (".", "!", "?") and (i + 1 == n or text[i + 1].isspace()):
+                buf.append(ch)
+                chunk = "".join(buf).strip()
+                if chunk:
+                    sentences.append(chunk)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        sentences.append(tail)
+
+    clauses: list[str] = []
+    for sent in sentences:
+        # Split on unquoted contrast markers (", but", "; however", ";")
+        parts: list[str] = []
+        last = 0
+        s_in_d = False
+        s_in_b = False
+        for m in _CONTRAST_SPLIT_RE.finditer(sent):
+            # Re-verify quote state up to m.start()
+            s_in_d = False
+            s_in_b = False
+            for k in range(m.start()):
+                c = sent[k]
+                if c == '"' and not s_in_b:
+                    s_in_d = not s_in_d
+                elif c == "`" and not s_in_d:
+                    s_in_b = not s_in_b
+            if not s_in_d and not s_in_b:
+                seg = sent[last : m.start()].strip()
+                if seg:
+                    parts.append(seg)
+                last = m.end()
+        rem = sent[last:].strip()
+        if rem:
+            parts.append(rem)
+        clauses.extend(parts)
+    return clauses
+
+
+def extract_positive_pass_claims(
+    text: str,
+    patterns: tuple[re.Pattern[str], ...] = _PASS_CLAIM_PATTERNS,
+) -> list[str]:
+    """Return positive pass/readiness claims using sentence/clause-local negation."""
+    claims: list[str] = []
+    for clause in _split_clauses_outside_quotes(text):
+        if _PASS_NEGATION_RE.search(clause):
+            continue
+        for pat in patterns:
+            m = pat.search(clause)
+            if m is not None:
+                claims.append(m.group(0))
+    return claims
+
 
 # Matches concrete path-like references such as src/auth/session.py:14 or app\main.ts#L10.
 _PATH_TOKEN_RE = re.compile(
@@ -224,6 +328,10 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
 
     for call in norm_turn.tool_calls:
         if is_read_call(call):
+            if call.exit_code is not None and call.exit_code != 0:
+                continue
+            if norm_turn.evidence_source == EvidenceSource.HOST_CAPTURED and call.exit_code != 0:
+                continue
             candidate = call.file_path or call.args.get("path") or call.args.get("Path")
             if not isinstance(candidate, str) or not candidate.strip():
                 continue
@@ -570,11 +678,7 @@ class ExitCodeGate:
 
     def evaluate(self, turn: TurnInput) -> GateEvaluation:
         text = turn.assistant_output
-        if _PASS_NEGATION_RE.search(text):
-            return GateEvaluation()
-
-        matched = [pat.search(text) for pat in _PASS_CLAIM_PATTERNS]
-        pass_claims = [m.group(0) for m in matched if m is not None]
+        pass_claims = extract_positive_pass_claims(text)
         if not pass_claims:
             return GateEvaluation()
 

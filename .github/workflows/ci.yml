@@ -34,8 +34,8 @@ jobs:
       - name: Run unit tests with coverage
         run: uv run pytest -v --cov=src --cov-fail-under=80
 
-      - name: Run synthetic compliance benchmark
-        run: uv run acb bench
+      - name: Run synthetic compliance benchmark (all tiers)
+        run: uv run acb bench --tier all
 
       - name: Run Module B mock A/B compliance eval
         run: uv run acb eval --mock

@@ -16,6 +16,7 @@ from agent_compliance.eval_harness import (
     OpenAICompatibleClient,
     run_eval_harness,
 )
+from agent_compliance.hooks import run_antigravity_stop_hook
 from agent_compliance.mcp_server import ComplianceMCPServer
 from agent_compliance.schemas import EnforcementAction, EnforcementMode, TurnInput
 from agent_compliance.verifier import ComplianceVerifier
@@ -117,6 +118,39 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     eval_p.add_argument("--json", action="store_true", help="Emit raw JSON report.")
     eval_p.add_argument("--out", default=None, help="Optional path to save JSON report.")
+
+    hook_p = sub.add_parser("hook", help="Run ACB as a host agent lifecycle hook.")
+    hook_sub = hook_p.add_subparsers(dest="hook_host", required=True)
+    ag_p = hook_sub.add_parser(
+        "antigravity",
+        help="Run as an Antigravity hooks.json Stop hook (stdin JSON -> stdout JSON).",
+    )
+    ag_p.add_argument(
+        "--mode",
+        choices=("strict", "passive"),
+        default="passive",
+        help=(
+            "Enforcement mode: passive logs only, strict blocks unverified stops "
+            "(default: passive)."
+        ),
+    )
+    ag_p.add_argument(
+        "--max-blocks",
+        type=int,
+        default=1,
+        help="Maximum continuation blocks per turn before failing open (default: 1).",
+    )
+    ag_p.add_argument("--log", default=None, help="Optional JSONL audit log path.")
+    ag_p.add_argument(
+        "--payload-log",
+        default=None,
+        help="Optional JSONL path to append raw host stdin payloads for diagnostics.",
+    )
+    ag_p.add_argument(
+        "--input",
+        default=None,
+        help="Optional path to a Stop hook JSON payload file (defaults to stdin).",
+    )
     return parser
 
 
@@ -269,6 +303,34 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(_format_eval_table(payload))
         return 0
+
+    if args.command == "hook":
+        if args.hook_host == "antigravity":
+            raw_text = (
+                Path(args.input).read_text(encoding="utf-8") if args.input else sys.stdin.read()
+            )
+            try:
+                hook_payload = json.loads(raw_text) if raw_text.strip() else {}
+            except json.JSONDecodeError:
+                print("{}")
+                return 0
+            if not isinstance(hook_payload, dict):
+                print("{}")
+                return 0
+            if args.payload_log:
+                p_log = Path(args.payload_log)
+                p_log.parent.mkdir(parents=True, exist_ok=True)
+                with p_log.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(hook_payload) + "\n")
+            result = run_antigravity_stop_hook(
+                hook_payload,
+                mode=EnforcementMode(args.mode),
+                max_blocks=args.max_blocks,
+                audit_log_path=args.log,
+            )
+            print(json.dumps(result.output))
+            return 0
+        return 1
 
     return 1
 

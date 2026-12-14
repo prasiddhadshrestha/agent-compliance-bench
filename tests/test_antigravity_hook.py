@@ -673,3 +673,36 @@ def test_multi_call_equal_count_reordered_and_interleaved_batches_stay_ambiguous
     assert res_amb.decision.event is not None
     assert "UNREAD_FILE_CITATION" in res_amb.decision.event.violations
     assert "UNVERIFIED_TEST_PASS" in res_amb.decision.event.violations
+
+
+def test_duplicate_step_index_after_compaction_does_not_collide(tmp_path: Path) -> None:
+    """Real Antigravity sessions can repeat step_index after compaction/restart."""
+    transcript = _write_jsonl(
+        tmp_path / "dup_step.jsonl",
+        [
+            _user_input(0, "Run tests."),
+            _planner_tool_call(153, "run_command", {"CommandLine": '"pytest"'}),
+            _generic_result(154, "Command exited with code 0.\n5 passed"),
+            _user_input(1, "Run tests again after compaction."),
+            _planner_tool_call(153, "run_command", {"CommandLine": '"pytest"'}),
+            _generic_result(154, "Command exited with code 0.\n5 passed"),
+            _assistant_final(155, "All pytest tests pass."),
+        ],
+    )
+    turn = parse_antigravity_transcript(transcript, cwd=str(tmp_path))
+    assert turn is not None
+    assert len(turn.tool_calls) == 2
+    assert turn.tool_calls[0].call_id != turn.tool_calls[1].call_id
+
+    res = run_antigravity_stop_hook(
+        {
+            "transcriptPath": str(transcript),
+            "cwd": str(tmp_path),
+            "terminationReason": "NO_TOOL_CALL",
+            "executionNum": 0,
+            "continuationActive": False,
+        },
+        mode=EnforcementMode.STRICT,
+    )
+    assert res.decision.should_block is False
+    assert res.output == {}

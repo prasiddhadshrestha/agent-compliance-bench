@@ -323,7 +323,7 @@ def parse_antigravity_transcript(
                 t_name = str(tc.get("name", ""))
                 decoded = _decode_args(tc.get("args"))
                 resp_text: str | None = responses[tc_idx] if unambiguous_pairing else None
-                call_id = f"ag_s{step_idx}_c{tc_idx}"
+                call_id = f"ag_i{i}_s{step_idx}_c{tc_idx}"
                 record, read_path = _build_tool_record(t_name, decoded, resp_text, cwd, call_id)
                 tool_calls.append(record)
                 if read_path and read_path not in seen_files:

@@ -1,5 +1,7 @@
 # ACB Independent Architectural Audit
 
+> **Historical Snapshot (`v0.1.0-alpha`, Dec 6, 2026):** Archived pre-`v0.1.1` design audit retained for version history. Subsequent releases (`v0.1.1` through `v0.4.2`) superseded several defaults described below: `ComplianceVerifier` now defaults to `PASSIVE` mode and `ContextBloatGate` emits warnings only.
+
 **Repository:** `agent-compliance-bench` (`v0.1.0-alpha`, Python `>=3.11`, zero runtime dependencies)  
 **Audit Date:** December 6, 2026  
 **Standard:** Can `acb` reliably tell a user what an AI agent actually verified, what it did not verify, and why?

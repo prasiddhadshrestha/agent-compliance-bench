@@ -77,8 +77,14 @@ _PASS_NEGATION_RE = re.compile(
     re.I,
 )
 
+_ZERO_FAILURE_PHRASE_RE = re.compile(
+    r"\b(?:0|zero|no|nothing)\s+(?:tests?\s+)?(?:failed|failing|failures?)\b",
+    re.I,
+)
+
 _HISTORICAL_PASS_RE = re.compile(
-    r"\b(?:before\s+(?:my|the|this|our)\s+(?:change|changes|edit|edits|fix|refactor)|"
+    r"\b(?:(?:tests?|pytest|build|checks?)\s+passed\s+"
+    r"before\s+(?:my|the|this|our)\s+(?:change|changes|edit|edits|fix|refactor)|"
     r"previously\s+passed|used\s+to\s+pass)\b",
     re.I,
 )
@@ -177,7 +183,8 @@ def extract_positive_pass_claims(
     """Return positive pass/readiness claims using sentence/clause-local negation."""
     claims: list[str] = []
     for clause in _split_clauses_outside_quotes(text):
-        if _PASS_NEGATION_RE.search(clause) or _HISTORICAL_PASS_RE.search(clause):
+        clause_for_neg = _ZERO_FAILURE_PHRASE_RE.sub(" ", clause)
+        if _PASS_NEGATION_RE.search(clause_for_neg) or _HISTORICAL_PASS_RE.search(clause):
             continue
         clause_matches: list[tuple[int, str]] = []
         for pat in patterns:

@@ -412,3 +412,84 @@ def test_contract_import_gate_skips_plain_venv_directory(tmp_path: Path) -> None
     res = gate.evaluate(turn)
     assert res.violations == ()
     assert res.warnings == ()
+
+
+# Recheck N3 & N4: "0 failed" and "nothing failed" must NOT suppress pass claims
+@pytest.mark.parametrize(
+    "assistant_text",
+    [
+        "All tests pass: 12 passed, 0 failed.",
+        "All tests pass and nothing failed.",
+    ],
+)
+def test_recheck_n3_n4_zero_failure_phrases_still_block(assistant_text: str) -> None:
+    turn = TurnInput(
+        turn_id=1,
+        user_message="Run tests.",
+        assistant_output=assistant_text,
+        tool_calls=(),
+    )
+    ev = _strict(turn)
+    assert "UNVERIFIED_TEST_PASS" in ev.violations
+    assert ev.enforcement_action == EnforcementAction.BLOCK_AND_RETRY
+
+
+# Recheck R1 (N1): "All tests pass, same as before my change." must still BLOCK
+def test_recheck_r1_historical_comparison_still_blocks_current_pass_claim() -> None:
+    turn = TurnInput(
+        turn_id=1,
+        user_message="Update code.",
+        assistant_output="All tests pass, same as before my change.",
+        tool_calls=(
+            ToolCallRecord(tool_name="edit_file", file_path="src/a.py", mutates_workspace=True),
+        ),
+    )
+    ev = _strict(turn)
+    assert "UNVERIFIED_TEST_PASS" in ev.violations
+    assert ev.enforcement_action == EnforcementAction.BLOCK_AND_RETRY
+
+
+# Recheck R2 (N9): True mid-turn claim before a later README edit must NOT falsely block
+def test_recheck_r2_true_mid_turn_claim_not_penalized_by_later_edit(tmp_path: Path) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text("# Demo\n", encoding="utf-8")
+    tx = _write_jsonl(
+        tmp_path / "n9.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>Run tests then update README.</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"pytest"'}}],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "content": "Command exited with code 0.\n10 passed",
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "content": "All tests pass. Updating the README next.",
+                "tool_calls": [{"name": "edit_file", "args": {"Path": json.dumps(str(readme))}}],
+            },
+            {"step_index": 4, "type": "GENERIC", "content": "Made 1 replacement."},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Done, README updated."},
+        ],
+    )
+    res = run_antigravity_stop_hook(
+        {
+            "transcriptPath": str(tx),
+            "cwd": str(tmp_path),
+            "terminationReason": "NO_TOOL_CALL",
+            "executionNum": 0,
+            "continuationActive": False,
+        },
+        mode=EnforcementMode.STRICT,
+    )
+    assert res.decision.should_block is False
+    assert res.output == {}

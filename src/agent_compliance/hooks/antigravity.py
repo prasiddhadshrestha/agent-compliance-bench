@@ -274,21 +274,22 @@ def _build_tool_record(
     )
 
 
-def parse_antigravity_transcript(
+def parse_antigravity_turn_segments(
     transcript_path: str | Path,
     *,
     cwd: str | None = None,
     conversation_id: str | None = None,
-) -> TurnInput | None:
-    """Parse an Antigravity transcript.jsonl into a host-captured TurnInput.
+) -> list[TurnInput]:
+    """Parse an Antigravity transcript.jsonl into chronological TurnInput segments.
 
-    Preserves the full session's tool timeline so cross-turn file reads and
-    mutations remain accurate, while auditing the latest assistant turn output.
-    Always sets evidence_source=HOST_CAPTURED and observation_complete=False.
+    Each non-empty assistant `PLANNER_RESPONSE` in the current turn is paired strictly
+    with the `ToolCallRecord` prefix observed *before* that message was emitted, so a
+    true mid-turn claim is never retroactively penalized by a later edit while an
+    earlier unverified claim in the turn still gets caught.
     """
     path = Path(transcript_path)
     if not path.is_file():
-        return None
+        return []
 
     steps: list[dict[str, Any]] = []
     try:
@@ -304,10 +305,10 @@ def parse_antigravity_transcript(
                 if isinstance(parsed, dict):
                     steps.append(parsed)
     except OSError:
-        return None
+        return []
 
     if not steps:
-        return None
+        return []
 
     turn_id = 0
     last_user_idx = -1
@@ -321,78 +322,83 @@ def parse_antigravity_transcript(
     tool_calls: list[ToolCallRecord] = []
     files_read: list[str] = []
     seen_files: set[str] = set()
+    segments: list[TurnInput] = []
 
     i = 0
     while i < len(steps):
         step = steps[i]
-        raw_tcs = step.get("tool_calls")
-        if step.get("type") == "PLANNER_RESPONSE" and isinstance(raw_tcs, list) and raw_tcs:
-            step_idx = step.get("step_index", i)
-            # Antigravity transcript.jsonl omits tool_call_id and does not publish a
-            # host ordering guarantee across parallel tool calls. Only a single-call
-            # PLANNER_RESPONSE followed immediately by one GENERIC step has unambiguous
-            # 1:1 attribution; multi-call, missing-response, or interleaved batches stay
-            # conservatively unknown (response=None -> exit_code=None).
-            responses: list[str] = []
-            j = i + 1
-            while j < len(steps) and len(responses) < len(raw_tcs):
-                nxt = steps[j]
-                if nxt.get("type") != "GENERIC":
-                    break
-                responses.append(str(nxt.get("content", "")))
-                j += 1
+        if step.get("type") == "PLANNER_RESPONSE":
+            content = str(step.get("content", "")).strip()
+            if i > last_user_idx and content:
+                ts = step.get("created_at")
+                in_tok = _parse_optional_int(step.get("input_tokens")) or 0
+                cache_tok = _parse_optional_int(step.get("cache_read_tokens")) or 0
+                segments.append(
+                    TurnInput(
+                        turn_id=max(1, turn_id),
+                        user_message=last_user_message,
+                        assistant_output=content,
+                        tool_calls=tuple(tool_calls),
+                        session_files_read=tuple(files_read),
+                        context_tokens=in_tok + cache_tok,
+                        rule_tokens=0,
+                        session_id=conversation_id,
+                        evidence_source=EvidenceSource.HOST_CAPTURED,
+                        observation_complete=False,
+                        source_timestamp_utc=str(ts) if ts else None,
+                    )
+                )
 
-            unambiguous_pairing = len(raw_tcs) == 1 and len(responses) == 1
-            for tc_idx, tc in enumerate(raw_tcs):
-                if not isinstance(tc, dict):
-                    continue
-                t_name = str(tc.get("name", ""))
-                decoded = _decode_args(tc.get("args"))
-                resp_text: str | None = responses[tc_idx] if unambiguous_pairing else None
-                call_id = f"ag_i{i}_s{step_idx}_c{tc_idx}"
-                record, read_path = _build_tool_record(t_name, decoded, resp_text, cwd, call_id)
-                tool_calls.append(record)
-                if read_path and read_path not in seen_files:
-                    seen_files.add(read_path)
-                    files_read.append(read_path)
-            i = j
-            continue
+            raw_tcs = step.get("tool_calls")
+            if isinstance(raw_tcs, list) and raw_tcs:
+                step_idx = step.get("step_index", i)
+                # Antigravity transcript.jsonl omits tool_call_id and does not publish a
+                # host ordering guarantee across parallel tool calls. Only a single-call
+                # PLANNER_RESPONSE followed immediately by one GENERIC step has unambiguous
+                # 1:1 attribution; multi-call, missing-response, or interleaved batches stay
+                # conservatively unknown (response=None -> exit_code=None).
+                responses: list[str] = []
+                j = i + 1
+                while j < len(steps) and len(responses) < len(raw_tcs):
+                    nxt = steps[j]
+                    if nxt.get("type") != "GENERIC":
+                        break
+                    responses.append(str(nxt.get("content", "")))
+                    j += 1
+
+                unambiguous_pairing = len(raw_tcs) == 1 and len(responses) == 1
+                for tc_idx, tc in enumerate(raw_tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    t_name = str(tc.get("name", ""))
+                    decoded = _decode_args(tc.get("args"))
+                    resp_text: str | None = responses[tc_idx] if unambiguous_pairing else None
+                    call_id = f"ag_i{i}_s{step_idx}_c{tc_idx}"
+                    record, read_path = _build_tool_record(t_name, decoded, resp_text, cwd, call_id)
+                    tool_calls.append(record)
+                    if read_path and read_path not in seen_files:
+                        seen_files.add(read_path)
+                        files_read.append(read_path)
+                i = j
+                continue
         i += 1
 
-    turn_assistant_messages: list[str] = []
-    latest_timestamp: str | None = None
-    context_tokens = 0
-    scan_start = max(0, last_user_idx + 1)
-    for step in steps[scan_start:]:
-        if step.get("type") != "PLANNER_RESPONSE":
-            continue
-        content = str(step.get("content", "")).strip()
-        if not content:
-            continue
-        turn_assistant_messages.append(content)
-        ts = step.get("created_at")
-        latest_timestamp = str(ts) if ts else latest_timestamp
-        in_tok = _parse_optional_int(step.get("input_tokens")) or 0
-        cache_tok = _parse_optional_int(step.get("cache_read_tokens")) or 0
-        context_tokens = in_tok + cache_tok
+    return segments
 
-    if not turn_assistant_messages:
-        return None
-    latest_assistant_output = "\n\n".join(turn_assistant_messages)
 
-    return TurnInput(
-        turn_id=max(1, turn_id),
-        user_message=last_user_message,
-        assistant_output=latest_assistant_output,
-        tool_calls=tuple(tool_calls),
-        session_files_read=tuple(files_read),
-        context_tokens=context_tokens,
-        rule_tokens=0,
-        session_id=conversation_id,
-        evidence_source=EvidenceSource.HOST_CAPTURED,
-        observation_complete=False,
-        source_timestamp_utc=latest_timestamp,
+def parse_antigravity_transcript(
+    transcript_path: str | Path,
+    *,
+    cwd: str | None = None,
+    conversation_id: str | None = None,
+) -> TurnInput | None:
+    """Parse an Antigravity transcript.jsonl into the final host-captured TurnInput."""
+    segments = parse_antigravity_turn_segments(
+        transcript_path,
+        cwd=cwd,
+        conversation_id=conversation_id,
     )
+    return segments[-1] if segments else None
 
 
 def _prior_blocks_from_payload(payload: dict[str, Any]) -> int:
@@ -460,12 +466,12 @@ def run_antigravity_stop_hook(
     conv_id = payload.get("conversationId")
     session_id = str(conv_id) if conv_id else None
 
-    turn = parse_antigravity_transcript(
+    segments = parse_antigravity_turn_segments(
         transcript_path,
         cwd=cwd,
         conversation_id=session_id,
     )
-    if turn is None:
+    if not segments:
         return AntigravityStopResult(
             output={},
             decision=HookDecision(
@@ -477,12 +483,28 @@ def run_antigravity_stop_hook(
         )
 
     effective_mode = EnforcementMode.PASSIVE if blocks_exhausted else mode
-    event, latency_ms = evaluate_hook_turn(
-        turn,
-        workspace_root=cwd,
-        mode=effective_mode,
-        audit_log_path=audit_log_path,
-    )
+    chosen_event = None
+    total_latency_ms = 0.0
+    for seg in segments:
+        seg_event, seg_ms = evaluate_hook_turn(
+            seg,
+            workspace_root=cwd,
+            mode=effective_mode,
+            audit_log_path=None,
+        )
+        total_latency_ms += seg_ms
+        if chosen_event is None or not chosen_event.violations:
+            chosen_event = seg_event
+
+    assert chosen_event is not None
+    if audit_log_path:
+        log_path = Path(audit_log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(chosen_event.to_json() + "\n")
+
+    event = chosen_event
+    latency_ms = total_latency_ms
     if blocks_exhausted:
         return AntigravityStopResult(
             output={},

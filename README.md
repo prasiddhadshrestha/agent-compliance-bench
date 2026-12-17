@@ -4,7 +4,7 @@
 
 Deterministic **guarddog middleware** that protects users from unsupported claims made by AI coding and execution agents.
 
-**Status:** v0.4.2 Implemented (`PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
+**Status:** v0.4.3 Implemented (`PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
 
 ## Why This Exists
 
@@ -84,7 +84,7 @@ Wire ACB directly into Antigravity's native `Stop` lifecycle hook (`--mode passi
 
 Or invoke directly from an installed environment (`acb hook antigravity --mode strict --max-blocks 1`).
 
-**Provenance, Latency & Known Limitations (`v0.4.2`):**
+**Provenance, Latency & Known Limitations (`v0.4.3`):**
 - **Provenance boundary:** Hook events record `evidence_source="host_captured"`, `provenance_verified=false`, and `observation_complete=false`. Local transcript files are host-written rather than self-reported MCP payloads, but are not cryptographically signed.
 - **Claim-detector scope:** Claim detection uses deterministic phrase-and-clause regexes rather than an LLM judge; novel prose paraphrases outside the pattern set will not trigger a gate.
 - **Measured full-hook latency (not sub-millisecond):** Observed locally on a private 6,363-line / 2,628-tool-call Antigravity transcript at `1,379.9 ms` total (`950.29 ms` gate verification; not bundled in-repo due to private session contents). Synthetic single-turn gate latency (`acb bench`) does not represent full-session transcript I/O.
@@ -104,7 +104,7 @@ Validated across 31 author-curated synthetic turn fixtures (`16 basic + 15 hard`
 | Fixture Precision / Recall / F1 | `1.000` / `1.000` / `1.000` (author-curated regression fixtures) |
 | Fixture False Positive Rate | `0.000` |
 | Synthetic Gate Latency (`--tier all`, 50 iters) | `p50 ~0.3 ms/turn` / `p95 ~10.8 ms/turn` (gates only; excludes full-transcript hook I/O) |
-| Unit Tests & Coverage | `162 / 162` passed (`pytest -v --cov=src`, `90.1%` coverage) |
+| Unit Tests & Coverage | `165 / 165` passed (`pytest -v --cov=src`, `90.2%` coverage) |
 
 ## License
 

@@ -184,11 +184,12 @@ def extract_positive_pass_claims(
     claims: list[str] = []
     for clause in _split_clauses_outside_quotes(text):
         clause_for_neg = _ZERO_FAILURE_PHRASE_RE.sub(" ", clause)
-        if _PASS_NEGATION_RE.search(clause_for_neg) or _HISTORICAL_PASS_RE.search(clause):
+        if _PASS_NEGATION_RE.search(clause_for_neg):
             continue
+        clause_for_claims = _HISTORICAL_PASS_RE.sub(" ", clause)
         clause_matches: list[tuple[int, str]] = []
         for pat in patterns:
-            m = pat.search(clause)
+            m = pat.search(clause_for_claims)
             if m is not None:
                 clause_matches.append((m.start(), m.group(0)))
         clause_matches.sort(key=lambda item: item[0])

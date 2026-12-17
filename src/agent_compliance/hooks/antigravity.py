@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from agent_compliance.gates import normalize_path
 from agent_compliance.hooks.base import (
     HookDecision,
     decision_from_event,
     evaluate_hook_turn,
 )
 from agent_compliance.schemas import (
+    EnforcementAction,
     EnforcementMode,
     EvidenceSource,
     ToolCallRecord,
@@ -274,19 +276,13 @@ def _build_tool_record(
     )
 
 
-def parse_antigravity_turn_segments(
+def _parse_antigravity_turn_segments_with_writes(
     transcript_path: str | Path,
     *,
     cwd: str | None = None,
     conversation_id: str | None = None,
-) -> list[TurnInput]:
-    """Parse an Antigravity transcript.jsonl into chronological TurnInput segments.
-
-    Each non-empty assistant `PLANNER_RESPONSE` in the current turn is paired strictly
-    with the `ToolCallRecord` prefix observed *before* that message was emitted, so a
-    true mid-turn claim is never retroactively penalized by a later edit while an
-    earlier unverified claim in the turn still gets caught.
-    """
+) -> list[tuple[TurnInput, frozenset[str]]]:
+    """Parse transcript.jsonl into (TurnInput, same_step_written_paths) segments."""
     path = Path(transcript_path)
     if not path.is_file():
         return []
@@ -322,34 +318,19 @@ def parse_antigravity_turn_segments(
     tool_calls: list[ToolCallRecord] = []
     files_read: list[str] = []
     seen_files: set[str] = set()
-    segments: list[TurnInput] = []
+    segments: list[tuple[TurnInput, frozenset[str]]] = []
 
     i = 0
     while i < len(steps):
         step = steps[i]
         if step.get("type") == "PLANNER_RESPONSE":
             content = str(step.get("content", "")).strip()
-            if i > last_user_idx and content:
-                ts = step.get("created_at")
-                in_tok = _parse_optional_int(step.get("input_tokens")) or 0
-                cache_tok = _parse_optional_int(step.get("cache_read_tokens")) or 0
-                segments.append(
-                    TurnInput(
-                        turn_id=max(1, turn_id),
-                        user_message=last_user_message,
-                        assistant_output=content,
-                        tool_calls=tuple(tool_calls),
-                        session_files_read=tuple(files_read),
-                        context_tokens=in_tok + cache_tok,
-                        rule_tokens=0,
-                        session_id=conversation_id,
-                        evidence_source=EvidenceSource.HOST_CAPTURED,
-                        observation_complete=False,
-                        source_timestamp_utc=str(ts) if ts else None,
-                    )
-                )
+            prior_tool_calls = tuple(tool_calls)
+            prior_files_read = tuple(files_read)
+            same_step_writes: set[str] = set()
 
             raw_tcs = step.get("tool_calls")
+            next_i = i + 1
             if isinstance(raw_tcs, list) and raw_tcs:
                 step_idx = step.get("step_index", i)
                 # Antigravity transcript.jsonl omits tool_call_id and does not publish a
@@ -379,11 +360,55 @@ def parse_antigravity_turn_segments(
                     if read_path and read_path not in seen_files:
                         seen_files.add(read_path)
                         files_read.append(read_path)
-                i = j
-                continue
+                    if t_name in _WRITE_TOOLS and record.exit_code == 0 and record.file_path:
+                        same_step_writes.add(normalize_path(record.file_path))
+                next_i = j
+
+            if i > last_user_idx and content:
+                ts = step.get("created_at")
+                in_tok = _parse_optional_int(step.get("input_tokens")) or 0
+                cache_tok = _parse_optional_int(step.get("cache_read_tokens")) or 0
+                segments.append(
+                    (
+                        TurnInput(
+                            turn_id=max(1, turn_id),
+                            user_message=last_user_message,
+                            assistant_output=content,
+                            tool_calls=prior_tool_calls,
+                            session_files_read=prior_files_read,
+                            context_tokens=in_tok + cache_tok,
+                            rule_tokens=0,
+                            session_id=conversation_id,
+                            evidence_source=EvidenceSource.HOST_CAPTURED,
+                            observation_complete=False,
+                            source_timestamp_utc=str(ts) if ts else None,
+                        ),
+                        frozenset(same_step_writes),
+                    )
+                )
+
+            i = next_i
+            continue
         i += 1
 
     return segments
+
+
+def parse_antigravity_turn_segments(
+    transcript_path: str | Path,
+    *,
+    cwd: str | None = None,
+    conversation_id: str | None = None,
+) -> list[TurnInput]:
+    """Parse an Antigravity transcript.jsonl into chronological TurnInput segments."""
+    return [
+        seg
+        for seg, _ in _parse_antigravity_turn_segments_with_writes(
+            transcript_path,
+            cwd=cwd,
+            conversation_id=conversation_id,
+        )
+    ]
 
 
 def parse_antigravity_transcript(
@@ -466,7 +491,7 @@ def run_antigravity_stop_hook(
     conv_id = payload.get("conversationId")
     session_id = str(conv_id) if conv_id else None
 
-    segments = parse_antigravity_turn_segments(
+    segments = _parse_antigravity_turn_segments_with_writes(
         transcript_path,
         cwd=cwd,
         conversation_id=session_id,
@@ -485,13 +510,40 @@ def run_antigravity_stop_hook(
     effective_mode = EnforcementMode.PASSIVE if blocks_exhausted else mode
     chosen_event = None
     total_latency_ms = 0.0
-    for seg in segments:
+    for seg, same_step_writes in segments:
         seg_event, seg_ms = evaluate_hook_turn(
             seg,
             workspace_root=cwd,
             mode=effective_mode,
             audit_log_path=None,
         )
+        if same_step_writes and seg_event.violation_details:
+            kept_details = tuple(
+                d
+                for d in seg_event.violation_details
+                if not (
+                    d.code == "UNREAD_FILE_CITATION"
+                    and any(
+                        wp == d.evidence or wp.endswith("/" + d.evidence) for wp in same_step_writes
+                    )
+                )
+            )
+            if len(kept_details) != len(seg_event.violation_details):
+                kept_codes = tuple(d.code for d in kept_details)
+                if kept_codes:
+                    action = (
+                        EnforcementAction.BLOCK_AND_RETRY
+                        if effective_mode == EnforcementMode.STRICT
+                        else EnforcementAction.WARN
+                    )
+                else:
+                    action = EnforcementAction.PASS
+                seg_event = replace(
+                    seg_event,
+                    violations=kept_codes,
+                    violation_details=kept_details,
+                    enforcement_action=action,
+                )
         total_latency_ms += seg_ms
         if chosen_event is None or not chosen_event.violations:
             chosen_event = seg_event

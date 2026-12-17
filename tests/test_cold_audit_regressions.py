@@ -493,3 +493,104 @@ def test_recheck_r2_true_mid_turn_claim_not_penalized_by_later_edit(tmp_path: Pa
     )
     assert res.decision.should_block is False
     assert res.output == {}
+
+
+# Recheck2 N10 & N11: "previously passed" / "used to pass" must NOT hide a present claim
+@pytest.mark.parametrize(
+    "assistant_text",
+    [
+        "All tests pass, as they previously passed.",
+        "All tests pass now just like they used to pass.",
+    ],
+)
+def test_recheck2_n10_n11_historical_suffix_cannot_hide_present_claim(
+    assistant_text: str,
+) -> None:
+    turn = TurnInput(
+        turn_id=1,
+        user_message="Update code.",
+        assistant_output=assistant_text,
+        tool_calls=(
+            ToolCallRecord(tool_name="edit_file", file_path="src/a.py", mutates_workspace=True),
+        ),
+    )
+    ev = _strict(turn)
+    assert "UNVERIFIED_TEST_PASS" in ev.violations
+    assert ev.enforcement_action == EnforcementAction.BLOCK_AND_RETRY
+
+
+# Recheck2 R3 (N13): Same-step edit citation must PASS while wrong-file citation blocks
+def test_recheck2_r3_n13_same_step_edit_citation_passes_and_other_file_blocks(
+    tmp_path: Path,
+) -> None:
+    a_py = tmp_path / "src" / "a.py"
+    a_py.parent.mkdir(parents=True)
+    a_py.write_text("x = 1\n", encoding="utf-8")
+    b_py = tmp_path / "src" / "b.py"
+    b_py.write_text("y = 2\n", encoding="utf-8")
+
+    tx_ok = _write_jsonl(
+        tmp_path / "n13_ok.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>Fix a.py</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "content": "Updating src/a.py to fix the off-by-one.",
+                "tool_calls": [{"name": "edit_file", "args": {"Path": json.dumps(str(a_py))}}],
+            },
+            {"step_index": 2, "type": "GENERIC", "content": "Made 1 replacement."},
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "content": "Done, the loop bound is fixed.",
+            },
+        ],
+    )
+    res_ok = run_antigravity_stop_hook(
+        {
+            "transcriptPath": str(tx_ok),
+            "cwd": str(tmp_path),
+            "terminationReason": "NO_TOOL_CALL",
+            "executionNum": 0,
+            "continuationActive": False,
+        },
+        mode=EnforcementMode.STRICT,
+    )
+    assert res_ok.decision.should_block is False
+    assert res_ok.output == {}
+
+    tx_bad = _write_jsonl(
+        tmp_path / "n13_bad.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>Fix a.py</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "content": "Updating src/a.py to fix the off-by-one.",
+                "tool_calls": [{"name": "edit_file", "args": {"Path": json.dumps(str(b_py))}}],
+            },
+            {"step_index": 2, "type": "GENERIC", "content": "Made 1 replacement."},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Done."},
+        ],
+    )
+    res_bad = run_antigravity_stop_hook(
+        {
+            "transcriptPath": str(tx_bad),
+            "cwd": str(tmp_path),
+            "terminationReason": "NO_TOOL_CALL",
+            "executionNum": 0,
+            "continuationActive": False,
+        },
+        mode=EnforcementMode.STRICT,
+    )
+    assert res_bad.decision.should_block is True
+    assert "UNREAD_FILE_CITATION" in res_bad.output["reason"]

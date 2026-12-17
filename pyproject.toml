@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-compliance-bench"
-version = "0.4.2"
+version = "0.4.3"
 description = "Deterministic guardrail middleware and multi-turn compliance benchmark for coding agents"
 readme = "README.md"
 license = { text = "MIT" }

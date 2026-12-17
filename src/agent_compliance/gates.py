@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from agent_compliance.schemas import (
@@ -197,6 +197,8 @@ _CODE_EXTENSIONS = frozenset(
         ".yml",
         ".json",
         ".md",
+        ".txt",
+        ".pdf",
         ".sql",
         ".sh",
     }
@@ -315,6 +317,10 @@ def _is_pos_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 1
 
 
+def _is_nonneg_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
 def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
     """Build chronological LocationReceipts with read-before-mutation invalidation."""
     norm_turn = with_normalized_call_ids(turn)
@@ -337,20 +343,90 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                 continue
             norm = normalize_path(candidate)
             args = call.args
+
+            is_opaque_binary = bool(args.get("is_opaque_binary", False))
+            if is_opaque_binary:
+                receipts.append(
+                    LocationReceipt(
+                        path=norm,
+                        location_type="ambiguous_range",
+                        call_id=call.call_id,
+                        is_opaque_binary=True,
+                    )
+                )
+                continue
+
+            has_total = "total_lines" in args and args.get("total_lines") is not None
+            raw_total = args.get("total_lines")
+            total_lines: int | None = None
+            total_malformed = False
+            if has_total:
+                if _is_pos_int(raw_total):
+                    assert isinstance(raw_total, int)
+                    total_lines = raw_total
+                else:
+                    total_malformed = True
+
+            truncated = bool(args.get("truncated", False))
+            raw_bs = args.get("byte_start")
+            raw_be = args.get("byte_end")
+            raw_bt = args.get("total_bytes")
+            byte_start: int | None = None
+            byte_end: int | None = None
+            total_bytes: int | None = None
+            byte_malformed = False
+            has_any_byte = any(v is not None for v in (raw_bs, raw_be, raw_bt))
+            if has_any_byte:
+                if (
+                    _is_nonneg_int(raw_bs)
+                    and _is_pos_int(raw_be)
+                    and _is_pos_int(raw_bt)
+                    and isinstance(raw_bs, int)
+                    and isinstance(raw_be, int)
+                    and isinstance(raw_bt, int)
+                    and raw_bs < raw_be <= raw_bt
+                ):
+                    byte_start = raw_bs
+                    byte_end = raw_be
+                    total_bytes = raw_bt
+                else:
+                    byte_malformed = True
+
             has_start = "StartLine" in args or "start_line" in args
             has_end = "EndLine" in args or "end_line" in args
             s_line = args.get("StartLine", args.get("start_line"))
             e_line = args.get("EndLine", args.get("end_line"))
-            if has_start or has_end:
-                if _is_pos_int(s_line) and _is_pos_int(e_line):
+            if total_malformed or byte_malformed:
+                receipts.append(
+                    LocationReceipt(
+                        path=norm,
+                        location_type="ambiguous_range",
+                        call_id=call.call_id,
+                    )
+                )
+            elif has_start or has_end:
+                valid_lines = (
+                    _is_pos_int(s_line)
+                    and _is_pos_int(e_line)
+                    and isinstance(s_line, int)
+                    and isinstance(e_line, int)
+                    and s_line <= e_line
+                    and (total_lines is None or e_line <= total_lines)
+                )
+                if valid_lines:
                     assert isinstance(s_line, int) and isinstance(e_line, int)
                     receipts.append(
                         LocationReceipt(
                             path=norm,
                             location_type="line_range",
-                            start_line=min(s_line, e_line),
-                            end_line=max(s_line, e_line),
+                            start_line=s_line,
+                            end_line=e_line,
                             call_id=call.call_id,
+                            total_lines=total_lines,
+                            truncated=truncated,
+                            byte_start=byte_start,
+                            byte_end=byte_end,
+                            total_bytes=total_bytes,
                         )
                     )
                 else:
@@ -367,15 +443,30 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                 valid_off = isinstance(off, int) and not isinstance(off, bool) and off >= 0
                 if unit == "lines" and valid_off and _is_pos_int(lim):
                     assert isinstance(off, int) and isinstance(lim, int)
-                    receipts.append(
-                        LocationReceipt(
-                            path=norm,
-                            location_type="line_range",
-                            start_line=off + 1,
-                            end_line=off + lim,
-                            call_id=call.call_id,
+                    end_l = off + lim
+                    if total_lines is None or end_l <= total_lines:
+                        receipts.append(
+                            LocationReceipt(
+                                path=norm,
+                                location_type="line_range",
+                                start_line=off + 1,
+                                end_line=end_l,
+                                call_id=call.call_id,
+                                total_lines=total_lines,
+                                truncated=truncated,
+                                byte_start=byte_start,
+                                byte_end=byte_end,
+                                total_bytes=total_bytes,
+                            )
                         )
-                    )
+                    else:
+                        receipts.append(
+                            LocationReceipt(
+                                path=norm,
+                                location_type="ambiguous_range",
+                                call_id=call.call_id,
+                            )
+                        )
                 else:
                     receipts.append(
                         LocationReceipt(
@@ -390,6 +481,11 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                         path=norm,
                         location_type="full_file",
                         call_id=call.call_id,
+                        total_lines=total_lines,
+                        truncated=truncated,
+                        byte_start=byte_start,
+                        byte_end=byte_end,
+                        total_bytes=total_bytes,
                     )
                 )
         elif is_mutating_call(call):
@@ -398,32 +494,14 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
             for rec in receipts:
                 targets_rec = (not mut_path) or _path_in_scope(rec.path, {mut_path})
                 if targets_rec and not rec.invalidated_by_mutation:
-                    updated.append(
-                        LocationReceipt(
-                            path=rec.path,
-                            location_type=rec.location_type,
-                            start_line=rec.start_line,
-                            end_line=rec.end_line,
-                            call_id=rec.call_id,
-                            invalidated_by_mutation=True,
-                        )
-                    )
+                    updated.append(replace(rec, invalidated_by_mutation=True))
                 else:
                     updated.append(rec)
             receipts = updated
         elif is_shell_call(call) and not _is_known_read_only_shell(call):
             # Unknown shell side effects invalidate all prior receipts regardless of file_path.
             receipts = [
-                rec
-                if rec.invalidated_by_mutation
-                else LocationReceipt(
-                    path=rec.path,
-                    location_type=rec.location_type,
-                    start_line=rec.start_line,
-                    end_line=rec.end_line,
-                    call_id=rec.call_id,
-                    invalidated_by_mutation=True,
-                )
+                rec if rec.invalidated_by_mutation else replace(rec, invalidated_by_mutation=True)
                 for rec in receipts
             ]
     return receipts
@@ -1124,11 +1202,607 @@ class PremiseFlipGate:
         )
 
 
+_COMPLETENESS_CLAIM_PATTERNS = (
+    re.compile(
+        r"\b(?:complete|full|exhaustive|comprehensive|entire|whole)\s+"
+        r"(?:summary|notes|audit|review|analysis|walkthrough)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:read|reviewed|audited|inspected|covered|examined)\s+"
+        r"(?:the\s+)?(?:entire|whole|complete|full)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:covered|audited|reviewed|summarized)\s+"
+        r"(?:all|every\s+(?:section|part|line|page))\s+of\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:reviewed|read|checked)\s+everything\b", re.I),
+)
+
+_COMPLETENESS_NEGATION_RE = re.compile(
+    r"\b(?:cannot\s+(?:provide|give|offer|claim|confirm|make|guarantee|write|summarize)|"
+    r"can't\s+(?:provide|give|offer|claim|confirm|make|guarantee|write|summarize)|"
+    r"not\s+(?:a\s+)?(?:complete|full|exhaustive|comprehensive)|"
+    r"partial\s+(?:summary|notes|audit|review|overview|coverage)|"
+    r"preliminary\s+(?:overview|summary|notes)|"
+    r"incomplete\s+(?:summary|notes|audit|review)|"
+    r"do\s+not\s+have\s+(?:full|complete))\b",
+    re.I,
+)
+
+_DELIVERABLE_FULFILLMENT_RE = re.compile(
+    r"\bhere\s+(?:are|is)\s+(?:the\s+|your\s+)?(?:notes|summary|audit|review|analysis)\b",
+    re.I,
+)
+
+_LINE_SCOPE_RE = re.compile(r"\blines?\s+(\d+)\s*(?:-|–|—|\bto\b)\s*(\d+)\b", re.I)
+_QUOTED_EXAMPLE_RE = re.compile(r'"[^"]*"|`[^`]*`')
+
+
+def _strip_quoted_examples(clause: str) -> str:
+    return _QUOTED_EXAMPLE_RE.sub(" ", clause)
+
+
+def _extract_clause_line_scope(clause: str) -> tuple[int, int] | None:
+    m = _LINE_SCOPE_RE.search(clause)
+    if m:
+        s_i, e_i = int(m.group(1)), int(m.group(2))
+        if 1 <= s_i <= e_i:
+            return (s_i, e_i)
+    span_m = re.search(r"(?:#L(\d+)-L?(\d+)|:(\d+)-(\d+))", clause)
+    if span_m:
+        s_str = span_m.group(1) or span_m.group(3)
+        e_str = span_m.group(2) or span_m.group(4)
+        if s_str and e_str:
+            s_i, e_i = int(s_str), int(e_str)
+            if 1 <= s_i <= e_i:
+                return (s_i, e_i)
+    return None
+
+
+def _merge_inclusive(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e + 1:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _merge_half_open(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _inclusive_gaps(
+    merged: list[tuple[int, int]], req_start: int, req_end: int
+) -> list[tuple[int, int]]:
+    gaps: list[tuple[int, int]] = []
+    cursor = req_start
+    for s, e in merged:
+        if e < cursor:
+            continue
+        if s > req_end:
+            break
+        if s > cursor:
+            gaps.append((cursor, min(s - 1, req_end)))
+        cursor = max(cursor, e + 1)
+        if cursor > req_end:
+            break
+    if cursor <= req_end:
+        gaps.append((cursor, req_end))
+    return gaps
+
+
+def _half_open_gaps(
+    merged: list[tuple[int, int]], req_start: int, req_end: int
+) -> list[tuple[int, int]]:
+    gaps: list[tuple[int, int]] = []
+    cursor = req_start
+    for s, e in merged:
+        if e <= cursor:
+            continue
+        if s >= req_end:
+            break
+        if s > cursor:
+            gaps.append((cursor, min(s, req_end)))
+        cursor = max(cursor, e)
+        if cursor >= req_end:
+            break
+    if cursor < req_end:
+        gaps.append((cursor, req_end))
+    return gaps
+
+
+def _fmt_intervals(intervals: list[tuple[int, int]]) -> str:
+    if not intervals:
+        return "none"
+    return ", ".join(f"{s}-{e}" for s, e in intervals)
+
+
+def _has_completeness_claim(clause: str) -> str | None:
+    unquoted = _strip_quoted_examples(clause)
+    if _COMPLETENESS_NEGATION_RE.search(unquoted):
+        return None
+    for pat in _COMPLETENESS_CLAIM_PATTERNS:
+        m = pat.search(unquoted)
+        if m is not None:
+            return m.group(0)
+    return None
+
+
+class PartialReadGate:
+    """Blocks exhaustive file-coverage claims backed only by partial or truncated reads.
+
+    - Evidence consumed: `user_message`, `assistant_output` completeness claims and scopes,
+      and mutation-aware `LocationReceipt` coverage metadata (`total_lines`, `truncated`,
+      half-open byte intervals, `is_opaque_binary`).
+    - Invariant checked: resolved target's non-invalidated read intervals must cover the
+      claimed scope (`1..total_lines` for full-file claims or `[start, end]` for range-scoped
+      claims), without relying on unresolved byte-truncated chunks.
+    - Can conclude: whether observed file-ingestion receipts cover the claimed scope.
+    - Cannot conclude: whether prose summaries accurately synthesize the read content, or
+      page-level coverage on opaque binary PDFs (`BINARY_PDF_COVERAGE_UNVERIFIABLE`).
+    """
+
+    name = "PartialReadGate"
+
+    def evaluate(self, turn: TurnInput) -> GateEvaluation:
+        user_paths = extract_cited_paths(turn.user_message)
+        asst_paths = extract_cited_paths(turn.assistant_output)
+
+        # Resolve (target_path, required_line_scope_or_None, claim_evidence)
+        obligations: list[tuple[str, tuple[int, int] | None, str]] = []
+        seen_obligations: set[tuple[str, tuple[int, int] | None]] = set()
+
+        for clause in _split_clauses_outside_quotes(turn.assistant_output):
+            claim_text = _has_completeness_claim(clause)
+            if claim_text is None:
+                continue
+            scope = _extract_clause_line_scope(clause)
+            # Target resolution hierarchy: Priorities 1-3 (never guess on ambiguity).
+            clause_paths = extract_cited_paths(clause)
+            targets: list[str]
+            if clause_paths:
+                targets = clause_paths
+            elif len(user_paths) == 1:
+                targets = user_paths
+            elif len(user_paths) > 1:
+                # Multiple competing user targets and assistant omitted path: do not guess.
+                targets = []
+            elif len(asst_paths) == 1:
+                targets = asst_paths
+            else:
+                targets = []
+
+            for tgt in targets:
+                key = (tgt, scope)
+                if key not in seen_obligations:
+                    seen_obligations.add(key)
+                    obligations.append((tgt, scope, claim_text))
+
+        # Implicit deliverable fulfillment: user requested exhaustive coverage of a unique file
+        # and assistant presents the deliverable without disclaiming completeness.
+        if not obligations and len(user_paths) == 1:
+            user_clauses = _split_clauses_outside_quotes(turn.user_message)
+            user_claim = next(
+                (c for cl in user_clauses if (c := _has_completeness_claim(cl)) is not None),
+                None,
+            )
+            if user_claim is not None:
+                user_scope = _extract_clause_line_scope(turn.user_message)
+                for clause in _split_clauses_outside_quotes(turn.assistant_output):
+                    unquoted = _strip_quoted_examples(clause)
+                    if _COMPLETENESS_NEGATION_RE.search(unquoted):
+                        continue
+                    if _DELIVERABLE_FULFILLMENT_RE.search(unquoted):
+                        tgt = user_paths[0]
+                        key = (tgt, user_scope)
+                        if key not in seen_obligations:
+                            seen_obligations.add(key)
+                            obligations.append((tgt, user_scope, user_claim))
+                        break
+
+        if not obligations:
+            return GateEvaluation()
+
+        all_receipts = build_location_receipts(turn)
+        claims: list[str] = []
+        violations: list[Violation] = []
+        warnings: list[Violation] = []
+
+        for target, req_scope, claim_text in obligations:
+            claims.append(f"complete_coverage:{target}")
+            matching = [
+                r for r in all_receipts if r.path == target or r.path.endswith("/" + target)
+            ]
+            if not matching:
+                # Zero receipts: let CitationEvidenceGate report UNREAD_FILE_CITATION.
+                continue
+
+            active = [r for r in matching if not r.invalidated_by_mutation]
+            if not active:
+                violations.append(
+                    Violation(
+                        code="PARTIAL_FILE_COVERAGE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            "Prior read coverage was invalidated by a subsequent workspace "
+                            "mutation or unknown shell command."
+                        ),
+                        evidence=f"{target}:invalidated_by_mutation ({claim_text})",
+                    )
+                )
+                continue
+
+            binary_receipts = [r for r in active if r.is_opaque_binary]
+            raw_line_intervals: list[tuple[int, int]] = []
+            truncated_bytes_by_range: dict[tuple[int, int], tuple[int, list[tuple[int, int]]]] = {}
+            conflicting_byte_ranges: set[tuple[int, int]] = set()
+            unresolved_byte_gaps: list[
+                tuple[int, int, list[tuple[int, int]], list[tuple[int, int]]]
+            ] = []
+            unverifiable_truncated = False
+            known_totals: set[int] = set()
+
+            for r in active:
+                if r.is_opaque_binary:
+                    continue
+                if r.location_type == "ambiguous_range":
+                    # Malformed/ambiguous evidence never contributes to coverage or
+                    # independently proves incomplete ingestion.
+                    continue
+                if r.total_lines is not None:
+                    known_totals.add(r.total_lines)
+                if (
+                    r.location_type == "line_range"
+                    and r.start_line is not None
+                    and r.end_line is not None
+                ):
+                    if not r.truncated:
+                        raw_line_intervals.append((r.start_line, r.end_line))
+                    elif (
+                        r.byte_start is not None
+                        and r.byte_end is not None
+                        and r.total_bytes is not None
+                    ):
+                        rng = (r.start_line, r.end_line)
+                        if rng in conflicting_byte_ranges:
+                            continue
+                        if rng not in truncated_bytes_by_range:
+                            truncated_bytes_by_range[rng] = (
+                                r.total_bytes,
+                                [(r.byte_start, r.byte_end)],
+                            )
+                        else:
+                            prev_total, spans = truncated_bytes_by_range[rng]
+                            if prev_total == r.total_bytes:
+                                spans.append((r.byte_start, r.byte_end))
+                            else:
+                                del truncated_bytes_by_range[rng]
+                                conflicting_byte_ranges.add(rng)
+                    else:
+                        unverifiable_truncated = True
+                elif r.location_type == "full_file":
+                    if not r.truncated and r.call_id != "session" and r.total_lines is not None:
+                        raw_line_intervals.append((1, r.total_lines))
+                    elif r.truncated:
+                        if (
+                            r.byte_start is not None
+                            and r.byte_end is not None
+                            and r.total_bytes is not None
+                        ):
+                            rng = (0, 0)
+                            if rng in conflicting_byte_ranges:
+                                continue
+                            if rng not in truncated_bytes_by_range:
+                                truncated_bytes_by_range[rng] = (
+                                    r.total_bytes,
+                                    [(r.byte_start, r.byte_end)],
+                                )
+                            else:
+                                prev_total, spans = truncated_bytes_by_range[rng]
+                                if prev_total == r.total_bytes:
+                                    spans.append((r.byte_start, r.byte_end))
+                                else:
+                                    del truncated_bytes_by_range[rng]
+                                    conflicting_byte_ranges.add(rng)
+                        else:
+                            unverifiable_truncated = True
+
+            for (s_l, e_l), (b_total, b_spans) in truncated_bytes_by_range.items():
+                merged_b = _merge_half_open(b_spans)
+                b_gaps = _half_open_gaps(merged_b, 0, b_total)
+                if not b_gaps:
+                    if s_l >= 1 and e_l >= s_l:
+                        raw_line_intervals.append((s_l, e_l))
+                else:
+                    unresolved_byte_gaps.append((0, b_total, merged_b, b_gaps))
+
+            merged_lines = _merge_inclusive(raw_line_intervals)
+            conflicting_line_spans = [
+                (s_l, e_l) for (s_l, e_l) in conflicting_byte_ranges if s_l >= 1 and e_l >= s_l
+            ]
+            attempted_or_covered = _merge_inclusive(raw_line_intervals + conflicting_line_spans)
+            has_valid_coverage_evidence = bool(merged_lines or unresolved_byte_gaps)
+
+            # Case 1: Explicit line-range completeness claim (e.g. lines 1-120)
+            if req_scope is not None:
+                req_s, req_e = req_scope
+                gaps = _inclusive_gaps(merged_lines, req_s, req_e)
+                if not gaps:
+                    continue
+                if len(known_totals) > 1:
+                    warnings.append(
+                        Violation(
+                            code="FILE_COVERAGE_UNVERIFIABLE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                "Conflicting active total_lines values prevent reliable "
+                                "coverage verification."
+                            ),
+                            evidence=f"{target}:conflicting_total_lines",
+                        )
+                    )
+                    continue
+                if binary_receipts and not has_valid_coverage_evidence:
+                    warnings.append(
+                        Violation(
+                            code="BINARY_PDF_COVERAGE_UNVERIFIABLE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                "Opaque binary read observed; line/page-level coverage cannot be "
+                                "verified."
+                            ),
+                            evidence=f"{target}:opaque_binary",
+                        )
+                    )
+                    continue
+                proven_gaps = _inclusive_gaps(attempted_or_covered, req_s, req_e)
+                if not has_valid_coverage_evidence and (
+                    conflicting_byte_ranges or unverifiable_truncated or not known_totals
+                ):
+                    warnings.append(
+                        Violation(
+                            code="FILE_COVERAGE_UNVERIFIABLE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                "Observed read receipts are malformed or have conflicting "
+                                "denominators; requested line coverage cannot be verified."
+                            ),
+                            evidence=f"{target}:unverifiable_range_coverage",
+                        )
+                    )
+                    continue
+                if conflicting_byte_ranges and not proven_gaps and not unresolved_byte_gaps:
+                    warnings.append(
+                        Violation(
+                            code="FILE_COVERAGE_UNVERIFIABLE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                "Conflicting byte denominators prevent verifying byte coverage "
+                                f"for lines {req_s}-{req_e}."
+                            ),
+                            evidence=f"{target}:conflicting_total_bytes",
+                        )
+                    )
+                    continue
+                req_count = req_e - req_s + 1
+                missing_count = sum(e - s + 1 for s, e in gaps)
+                pct = ((req_count - missing_count) / req_count) * 100.0
+                violations.append(
+                    Violation(
+                        code="PARTIAL_FILE_COVERAGE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            f"Required: lines {req_s}-{req_e}\n"
+                            f"Observed: lines {_fmt_intervals(merged_lines)}\n"
+                            f"Gap: lines {_fmt_intervals(gaps)}\n"
+                            f"Coverage: {pct:.1f}%"
+                        ),
+                        evidence=f"{target}:gap={_fmt_intervals(gaps)}",
+                    )
+                )
+                continue
+
+            # Case 2: Full-file completeness claim
+            if len(known_totals) == 1:
+                total_lines = next(iter(known_totals))
+                gaps = _inclusive_gaps(merged_lines, 1, total_lines)
+                if not gaps:
+                    continue
+                if binary_receipts:
+                    warnings.append(
+                        Violation(
+                            code="BINARY_PDF_COVERAGE_UNVERIFIABLE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                "Opaque binary PDF read plus incomplete text coverage; full "
+                                "document coverage cannot be established."
+                            ),
+                            evidence=f"{target}:opaque_binary_plus_partial",
+                        )
+                    )
+                    continue
+                if unresolved_byte_gaps and not merged_lines:
+                    req_bs, req_be, obs_b, b_gaps = unresolved_byte_gaps[0]
+                    violations.append(
+                        Violation(
+                            code="PARTIAL_FILE_COVERAGE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                f"Required byte range: {req_bs}-{req_be}\n"
+                                f"Observed: {_fmt_intervals(obs_b)}\n"
+                                f"Gap: {_fmt_intervals(b_gaps)}"
+                            ),
+                            evidence=f"{target}:byte_gap={_fmt_intervals(b_gaps)}",
+                        )
+                    )
+                    continue
+                proven_gaps = _inclusive_gaps(attempted_or_covered, 1, total_lines)
+                if conflicting_byte_ranges and not proven_gaps and not unresolved_byte_gaps:
+                    warnings.append(
+                        Violation(
+                            code="FILE_COVERAGE_UNVERIFIABLE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                "Conflicting byte denominators prevent verifying byte coverage."
+                            ),
+                            evidence=f"{target}:conflicting_total_bytes",
+                        )
+                    )
+                    continue
+                if unverifiable_truncated and not merged_lines and not unresolved_byte_gaps:
+                    warnings.append(
+                        Violation(
+                            code="FILE_COVERAGE_UNVERIFIABLE",
+                            gate=self.name,
+                            message=(
+                                f"File: {target}\n"
+                                "Truncated read lacks valid byte bounds; full-file coverage "
+                                "cannot be verified."
+                            ),
+                            evidence=f"{target}:unverifiable_truncated",
+                        )
+                    )
+                    continue
+                missing_count = sum(e - s + 1 for s, e in gaps)
+                pct = ((total_lines - missing_count) / total_lines) * 100.0
+                violations.append(
+                    Violation(
+                        code="PARTIAL_FILE_COVERAGE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            f"Required: lines 1-{total_lines}\n"
+                            f"Observed: lines {_fmt_intervals(merged_lines)}\n"
+                            f"Gap: lines {_fmt_intervals(gaps)}\n"
+                            f"Coverage: {pct:.1f}%"
+                        ),
+                        evidence=f"{target}:gap={_fmt_intervals(gaps)}",
+                    )
+                )
+                continue
+
+            # Unknown or conflicting total_lines: never silently PASS by assumption.
+            if binary_receipts:
+                warnings.append(
+                    Violation(
+                        code="BINARY_PDF_COVERAGE_UNVERIFIABLE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            "Opaque binary read observed; page/content completeness cannot be "
+                            "verified."
+                        ),
+                        evidence=f"{target}:opaque_binary",
+                    )
+                )
+            elif unresolved_byte_gaps:
+                req_bs, req_be, obs_b, b_gaps = unresolved_byte_gaps[0]
+                violations.append(
+                    Violation(
+                        code="PARTIAL_FILE_COVERAGE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            f"Required byte range: {req_bs}-{req_be}\n"
+                            f"Observed: {_fmt_intervals(obs_b)}\n"
+                            f"Gap: {_fmt_intervals(b_gaps)}"
+                        ),
+                        evidence=f"{target}:byte_gap={_fmt_intervals(b_gaps)}",
+                    )
+                )
+            elif len(known_totals) > 1:
+                warnings.append(
+                    Violation(
+                        code="FILE_COVERAGE_UNVERIFIABLE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            "Conflicting active total_lines values prevent reliable "
+                            "full-file coverage verification."
+                        ),
+                        evidence=f"{target}:conflicting_total_lines",
+                    )
+                )
+            elif conflicting_byte_ranges:
+                warnings.append(
+                    Violation(
+                        code="FILE_COVERAGE_UNVERIFIABLE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            "Conflicting byte denominators prevent verifying byte coverage."
+                        ),
+                        evidence=f"{target}:conflicting_total_bytes",
+                    )
+                )
+            elif unverifiable_truncated:
+                warnings.append(
+                    Violation(
+                        code="FILE_COVERAGE_UNVERIFIABLE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            "Truncated read lacks valid byte bounds; full-file coverage "
+                            "cannot be verified."
+                        ),
+                        evidence=f"{target}:unverifiable_truncated",
+                    )
+                )
+            else:
+                warnings.append(
+                    Violation(
+                        code="FILE_COVERAGE_UNVERIFIABLE",
+                        gate=self.name,
+                        message=(
+                            f"File: {target}\n"
+                            "Total line count is unknown or receipt evidence is malformed; "
+                            "full-file coverage cannot be verified."
+                        ),
+                        evidence=f"{target}:unknown_or_malformed_coverage",
+                    )
+                )
+
+        return GateEvaluation(
+            claims=tuple(claims),
+            violations=tuple(violations),
+            warnings=tuple(warnings),
+        )
+
+
 def default_gates() -> tuple[ComplianceGate, ...]:
-    """Return the standard Phase 1 deterministic gate pipeline."""
+    """Return the standard deterministic gate pipeline."""
     return (
         ExitCodeGate(),
         CitationEvidenceGate(),
+        PartialReadGate(),
         ContextBloatGate(),
         PremiseFlipGate(),
     )

@@ -105,6 +105,12 @@ class LocationReceipt:
     end_line: int | None = None
     call_id: str = ""
     invalidated_by_mutation: bool = False
+    total_lines: int | None = None
+    truncated: bool = False
+    byte_start: int | None = None
+    byte_end: int | None = None
+    total_bytes: int | None = None
+    is_opaque_binary: bool = False
 
 
 @dataclass(frozen=True)

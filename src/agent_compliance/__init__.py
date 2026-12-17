@@ -27,6 +27,7 @@ from agent_compliance.eval_harness import (
     matched_context_ladder_scenarios,
     run_eval_harness,
 )
+from agent_compliance.gates import PartialReadGate
 from agent_compliance.mcp_server import ComplianceMCPServer, summarize_audit_log
 from agent_compliance.schemas import (
     ClaimReference,
@@ -62,6 +63,7 @@ __all__ = [
     "MockLLMClient",
     "OllamaClient",
     "OpenAICompatibleClient",
+    "PartialReadGate",
     "PromptBudgetMetadata",
     "ScenarioOutcome",
     "ToolCallRecord",

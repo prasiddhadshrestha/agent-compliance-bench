@@ -23,10 +23,17 @@ from agent_compliance.schemas import (
 
 _EXIT_CODE_RE = re.compile(r"Command exited with code (-?\d+)\.")
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_SHOWING_LINES_RE = re.compile(r"Showing lines (\d+)-(\d+) of (\d+)")
+_PARTIAL_READ_RE = re.compile(
+    r"Partial read \(lines (\d+)-(\d+) of (\d+)\)\.\s*"
+    r"Showing bytes (\d+)-(\d+) of (\d+)"
+)
+_BINARY_FILE_RE = re.compile(r"Showing binary file of type\s+\S+", re.I)
 _STEP_ERROR_MARKER = "Encountered error in step execution:"
 _READ_SUCCESS_MARKERS = (
     "Showing lines ",
     "Partial read (",
+    "Showing binary file of type ",
     "Empty file",
     "Total Lines:",
     "File Path:",
@@ -201,6 +208,24 @@ def _build_tool_record(
         if end_line is not None:
             read_args["EndLine"] = end_line
         read_exit = _classify_read_outcome(response_content)
+        if read_exit == 0 and response_content:
+            partial_m = _PARTIAL_READ_RE.search(response_content)
+            lines_m = _SHOWING_LINES_RE.search(response_content)
+            if partial_m:
+                read_args["StartLine"] = int(partial_m.group(1))
+                read_args["EndLine"] = int(partial_m.group(2))
+                read_args["total_lines"] = int(partial_m.group(3))
+                read_args["truncated"] = True
+                read_args["byte_start"] = int(partial_m.group(4))
+                read_args["byte_end"] = int(partial_m.group(5))
+                read_args["total_bytes"] = int(partial_m.group(6))
+            elif lines_m:
+                read_args["StartLine"] = int(lines_m.group(1))
+                read_args["EndLine"] = int(lines_m.group(2))
+                read_args["total_lines"] = int(lines_m.group(3))
+                read_args["truncated"] = False
+            elif _BINARY_FILE_RE.search(response_content):
+                read_args["is_opaque_binary"] = True
         return (
             ToolCallRecord(
                 tool_name="read_file",

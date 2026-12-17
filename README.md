@@ -2,7 +2,7 @@
 
 Deterministic **guarddog middleware** that protects users from unsupported claims made by AI coding and execution agents.
 
-**Status:** v0.3.0 Implemented (Private Repo; `PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
+**Status:** v0.4.0 Implemented (Private Repo; `PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
 
 ## Why This Exists
 
@@ -19,7 +19,7 @@ Full system map, gate contracts, and open backlog: [docs/ARCHITECTURE.md](docs/A
 
 | Module | Scope | Status | Spec |
 | :--- | :--- | :--- | :--- |
-| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `ContextBloatGate`, `PremiseFlipGate`, `CICommandParityGate`, `ContractImportGate`), `LocationReceipt` + `EvidenceSource` provenance, JSONL logger, CLI (`--workspace`), MCP stdio server | Implemented (`v0.1.1`) | [docs/V0_1_1_IMPLEMENTATION_SPEC.md](docs/V0_1_1_IMPLEMENTATION_SPEC.md) |
+| **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `PartialReadGate`, `ContextBloatGate`, `PremiseFlipGate`, `CICommandParityGate`, `ContractImportGate`), `LocationReceipt` + `EvidenceSource` provenance, JSONL logger, CLI (`--workspace`), MCP stdio server | Implemented (`v0.4.0`) | [docs/V0_1_1_IMPLEMENTATION_SPEC.md](docs/V0_1_1_IMPLEMENTATION_SPEC.md) |
 | **Module A Lifecycle Hooks (`src/agent_compliance/hooks/`)** | Host-agnostic hook runner + Antigravity native `Stop` hook adapter (`acb hook antigravity`), `HOST_CAPTURED` transcript parser, 0-based `executionNum` loop guard (`--max-blocks`), clause-local negation | Implemented (`v0.3.0`) | [docs/RFC-001.md](docs/RFC-001.md) |
 | **Module B (`benchmark.py` + `eval_harness.py`)** | Tiered synthetic benchmark (`--tier basic\|hard\|all`) + real-context A/B eval (`--real-context`, `--rule-placement`, `OllamaClient` `num_ctx`, warning telemetry) | Implemented (`v0.2.0`) | [BUILD_CONTRACT.md](BUILD_CONTRACT.md) |
 
@@ -87,7 +87,9 @@ Or invoke directly from an installed environment (`acb hook antigravity --mode s
 - **Measured full-hook latency (not sub-millisecond):** On a real 6,363-line / 2,628-tool-call Antigravity transcript, end-to-end hook parsing + verification measured **`1,379.9 ms`** total (**`950.29 ms`** gate verification). Synthetic single-turn gate latency (`acb bench`) does not represent full-session transcript I/O.
 - **Retry protection:** Uses Antigravity's verified 0-based `executionNum` (`0` initial stop, `1` after first block, `2` after second block) against `--max-blocks` (with `continuationActive` fallback when `executionNum` is absent), and fails open (`{}`) on non-`NO_TOOL_CALL` terminations or unreadable transcripts.
 - **Tool-response attribution limitation:** Antigravity `transcript.jsonl` omits `tool_call_id` and does not publish a host ordering guarantee across parallel tool calls. Only single-call steps (`1` call followed immediately by `1` `GENERIC` step) receive verified response attribution; multi-call, interleaved, or missing-response batches stay conservatively unknown (`exit_code=None`, no `LocationReceipt` granted, writes still conservatively invalidate prior receipts).
+- **Partial-read & opaque-binary coverage (`PartialReadGate`, `v0.4.0`):** Included in `default_gates()`. Compares clause-local exhaustive claims (`complete summary`, `full notes`, `complete audit`, etc.) against non-invalidated inclusive line intervals (`[start, end]`) and half-open byte intervals (`[byte_start, byte_end)`). Blocks proven incomplete reads (`PARTIAL_FILE_COVERAGE` in `STRICT`, `WARN` in `PASSIVE`), emits non-blocking `BINARY_PDF_COVERAGE_UNVERIFIABLE` for opaque binary PDF reads and `FILE_COVERAGE_UNVERIFIABLE` when `total_lines` is unknown/conflicting or receipts are malformed-only.
 - **Outcome & negation boundaries:** Read/Edit/Write outcomes require positive host output markers (never assumed `exit_code=0`); unrecognized output formats default to `None`. Clause-local negation is quote-aware regex splitting, not a full natural-language parser.
+- **Stop hook wire semantics:** Antigravity's `Stop` hook protocol encodes a **blocked stop / forced retry** (`EnforcementAction.BLOCK_AND_RETRY`) as stdout JSON `{"decision": "continue", "reason": "..."}` and an **allowed stop** (`PASS` / `PASSIVE` `WARN` / `max_blocks` reached) as `{}`.
 
 ## Measured Synthetic Benchmark (`uv run acb bench --tier all`)
 
@@ -100,7 +102,7 @@ Validated across 31 deterministic synthetic turn transcripts (`16 basic + 15 har
 | False Positive Rate | `0.000` |
 | Synthetic Gate Latency (`--tier all`, 50 iters) | `p50 ~0.3 ms/turn` / `p95 ~10.8 ms/turn` (gates only; excludes full-transcript hook I/O) |
 | Full-Session Antigravity Hook Latency | `1,379.9 ms` total / `950.29 ms` verify (6,363 lines, 2,628 tool calls) |
-| Unit Tests & Coverage | `102 / 102` passed (`pytest -v --cov=src`, `90.5%` coverage) |
+| Unit Tests & Coverage | `136 / 136` passed (`pytest -v --cov=src`, `89.7%` coverage) |
 
 ## License
 

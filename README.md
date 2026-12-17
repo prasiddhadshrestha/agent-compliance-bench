@@ -1,8 +1,10 @@
 # agent-compliance-bench
 
+[![CI](https://github.com/prasiddhadshrestha/agent-compliance-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/prasiddhadshrestha/agent-compliance-bench/actions/workflows/ci.yml)
+
 Deterministic **guarddog middleware** that protects users from unsupported claims made by AI coding and execution agents.
 
-**Status:** v0.4.0 Implemented (Private Repo; `PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
+**Status:** v0.4.0 Implemented (`PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
 
 ## Why This Exists
 

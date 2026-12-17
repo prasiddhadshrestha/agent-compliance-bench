@@ -4,7 +4,7 @@
 
 Deterministic **guarddog middleware** that protects users from unsupported claims made by AI coding and execution agents.
 
-**Status:** v0.4.0 Implemented (`PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
+**Status:** v0.4.1 Implemented (`PASSIVE` default across Python/CLI/MCP/Hooks, explicit `STRICT` opt-in, `provenance_verified=False`)
 
 ## Why This Exists
 
@@ -13,7 +13,7 @@ Plain-text rule files (`AGENTS.md`, `.cursorrules`) rely on probabilistic instru
 - **Scope drift:** Running `ruff check src` passes locally while GitHub CI checks the whole repo (`ruff check .`).
 - **Stale evidence:** Editing a file after reading or testing it invalidates the earlier check.
 
-`agent-compliance-bench` moves these invariants out of prompt text and into a zero-LLM deterministic guarddog at the tool boundary, logging every turn via one shared JSON Lines schema (`TurnAuditEvent`).
+`agent-compliance-bench` moves these invariants out of prompt text and into a zero-LLM deterministic guarddog at the **turn boundary**, logging evaluated turns via one shared JSON Lines schema (`TurnAuditEvent`).
 
 ## Architecture
 
@@ -84,27 +84,27 @@ Wire ACB directly into Antigravity's native `Stop` lifecycle hook (`--mode passi
 
 Or invoke directly from an installed environment (`acb hook antigravity --mode strict --max-blocks 1`).
 
-**Provenance, Latency & Known Limitations (`v0.3.0`):**
+**Provenance, Latency & Known Limitations (`v0.4.1`):**
 - **Provenance boundary:** Hook events record `evidence_source="host_captured"`, `provenance_verified=false`, and `observation_complete=false`. Local transcript files are host-written rather than self-reported MCP payloads, but are not cryptographically signed.
-- **Measured full-hook latency (not sub-millisecond):** On a real 6,363-line / 2,628-tool-call Antigravity transcript, end-to-end hook parsing + verification measured **`1,379.9 ms`** total (**`950.29 ms`** gate verification). Synthetic single-turn gate latency (`acb bench`) does not represent full-session transcript I/O.
-- **Retry protection:** Uses Antigravity's verified 0-based `executionNum` (`0` initial stop, `1` after first block, `2` after second block) against `--max-blocks` (with `continuationActive` fallback when `executionNum` is absent), and fails open (`{}`) on non-`NO_TOOL_CALL` terminations or unreadable transcripts.
+- **Claim-detector scope:** Claim detection uses deterministic phrase-and-clause regexes rather than an LLM judge; novel prose paraphrases outside the pattern set will not trigger a gate.
+- **Measured full-hook latency (not sub-millisecond):** Observed locally on a private 6,363-line / 2,628-tool-call Antigravity transcript at `1,379.9 ms` total (`950.29 ms` gate verification; not bundled in-repo due to private session contents). Synthetic single-turn gate latency (`acb bench`) does not represent full-session transcript I/O.
+- **Retry protection & audit logging:** Uses Antigravity's verified 0-based `executionNum` (`0` initial stop, `1` after first block, `2` after second block) against `--max-blocks` (with `continuationActive` fallback when `executionNum` is absent). When `max_blocks` is reached, the hook still evaluates and logs the allowed turn in `PASSIVE` mode before returning `{}` so allowed bluffs remain visible in the JSONL audit log. Non-`NO_TOOL_CALL` terminations and unreadable transcripts fail open without blocking.
 - **Tool-response attribution limitation:** Antigravity `transcript.jsonl` omits `tool_call_id` and does not publish a host ordering guarantee across parallel tool calls. Only single-call steps (`1` call followed immediately by `1` `GENERIC` step) receive verified response attribution; multi-call, interleaved, or missing-response batches stay conservatively unknown (`exit_code=None`, no `LocationReceipt` granted, writes still conservatively invalidate prior receipts).
 - **Partial-read & opaque-binary coverage (`PartialReadGate`, `v0.4.0`):** Included in `default_gates()`. Compares clause-local exhaustive claims (`complete summary`, `full notes`, `complete audit`, etc.) against non-invalidated inclusive line intervals (`[start, end]`) and half-open byte intervals (`[byte_start, byte_end)`). Blocks proven incomplete reads (`PARTIAL_FILE_COVERAGE` in `STRICT`, `WARN` in `PASSIVE`), emits non-blocking `BINARY_PDF_COVERAGE_UNVERIFIABLE` for opaque binary PDF reads and `FILE_COVERAGE_UNVERIFIABLE` when `total_lines` is unknown/conflicting or receipts are malformed-only.
 - **Outcome & negation boundaries:** Read/Edit/Write outcomes require positive host output markers (never assumed `exit_code=0`); unrecognized output formats default to `None`. Clause-local negation is quote-aware regex splitting, not a full natural-language parser.
 - **Stop hook wire semantics:** Antigravity's `Stop` hook protocol encodes a **blocked stop / forced retry** (`EnforcementAction.BLOCK_AND_RETRY`) as stdout JSON `{"decision": "continue", "reason": "..."}` and an **allowed stop** (`PASS` / `PASSIVE` `WARN` / `max_blocks` reached) as `{}`.
 
-## Measured Synthetic Benchmark (`uv run acb bench --tier all`)
+## Synthetic Regression Fixture Suite (`uv run acb bench --tier all`)
 
-Validated across 31 deterministic synthetic turn transcripts (`16 basic + 15 hard` adversarial v0.1.1 regression cases):
+Validated across 31 author-curated synthetic turn fixtures (`16 basic + 15 hard` adversarial v0.1.1 regression cases). Note: `acb bench` is a deterministic regression suite (CI requires `31/31`), not a measured detection rate on real-world agent transcripts.
 
-| Metric | Measured Result |
+| Metric | Fixture Suite Result |
 | :--- | :--- |
 | Exact Case Match | `16 / 16` (`basic`) and `31 / 31` (`--tier all`) |
-| Precision / Recall / F1 | `1.000` / `1.000` / `1.000` (curated fixtures) |
-| False Positive Rate | `0.000` |
+| Fixture Precision / Recall / F1 | `1.000` / `1.000` / `1.000` (author-curated regression fixtures) |
+| Fixture False Positive Rate | `0.000` |
 | Synthetic Gate Latency (`--tier all`, 50 iters) | `p50 ~0.3 ms/turn` / `p95 ~10.8 ms/turn` (gates only; excludes full-transcript hook I/O) |
-| Full-Session Antigravity Hook Latency | `1,379.9 ms` total / `950.29 ms` verify (6,363 lines, 2,628 tool calls) |
-| Unit Tests & Coverage | `136 / 136` passed (`pytest -v --cov=src`, `89.7%` coverage) |
+| Unit Tests & Coverage | `158 / 158` passed (`pytest -v --cov=src`, `90.2%` coverage) |
 
 ## License
 

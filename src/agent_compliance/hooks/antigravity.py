@@ -82,14 +82,15 @@ def parse_antigravity_arg(value: Any) -> Any:
 
 
 def extract_exit_code(content: str) -> int | None:
-    """Extract shell exit code from an Antigravity GENERIC tool output block."""
+    """Extract shell exit code from the Antigravity host header (never program stdout)."""
     if not content:
         return None
-    matches = _EXIT_CODE_RE.findall(content)
-    if not matches:
+    header = content.split("\nCommand output:", 1)[0]
+    match = _EXIT_CODE_RE.search(header)
+    if not match:
         return None
     try:
-        return int(matches[-1])
+        return int(match.group(1))
     except ValueError:
         return None
 
@@ -358,26 +359,26 @@ def parse_antigravity_transcript(
             continue
         i += 1
 
-    latest_assistant_output = ""
+    turn_assistant_messages: list[str] = []
     latest_timestamp: str | None = None
     context_tokens = 0
     scan_start = max(0, last_user_idx + 1)
-    for step in reversed(steps[scan_start:]):
+    for step in steps[scan_start:]:
         if step.get("type") != "PLANNER_RESPONSE":
             continue
         content = str(step.get("content", "")).strip()
         if not content:
             continue
-        latest_assistant_output = content
+        turn_assistant_messages.append(content)
         ts = step.get("created_at")
-        latest_timestamp = str(ts) if ts else None
+        latest_timestamp = str(ts) if ts else latest_timestamp
         in_tok = _parse_optional_int(step.get("input_tokens")) or 0
         cache_tok = _parse_optional_int(step.get("cache_read_tokens")) or 0
         context_tokens = in_tok + cache_tok
-        break
 
-    if not latest_assistant_output:
+    if not turn_assistant_messages:
         return None
+    latest_assistant_output = "\n\n".join(turn_assistant_messages)
 
     return TurnInput(
         turn_id=max(1, turn_id),
@@ -433,14 +434,7 @@ def run_antigravity_stop_hook(
             ),
         )
 
-    if max_blocks <= 0 or _prior_blocks_from_payload(payload) >= max_blocks:
-        return AntigravityStopResult(
-            output={},
-            decision=HookDecision(
-                should_block=False,
-                skipped_reason="max_blocks_reached",
-            ),
-        )
+    blocks_exhausted = max_blocks <= 0 or _prior_blocks_from_payload(payload) >= max_blocks
 
     transcript_path = payload.get("transcriptPath")
     if not isinstance(transcript_path, str) or not transcript_path.strip():
@@ -448,7 +442,9 @@ def run_antigravity_stop_hook(
             output={},
             decision=HookDecision(
                 should_block=False,
-                skipped_reason="missing_transcript_path",
+                skipped_reason="max_blocks_reached"
+                if blocks_exhausted
+                else "missing_transcript_path",
             ),
         )
 
@@ -474,16 +470,29 @@ def run_antigravity_stop_hook(
             output={},
             decision=HookDecision(
                 should_block=False,
-                skipped_reason="unreadable_or_empty_transcript",
+                skipped_reason=(
+                    "max_blocks_reached" if blocks_exhausted else "unreadable_or_empty_transcript"
+                ),
             ),
         )
 
+    effective_mode = EnforcementMode.PASSIVE if blocks_exhausted else mode
     event, latency_ms = evaluate_hook_turn(
         turn,
         workspace_root=cwd,
-        mode=mode,
+        mode=effective_mode,
         audit_log_path=audit_log_path,
     )
+    if blocks_exhausted:
+        return AntigravityStopResult(
+            output={},
+            decision=HookDecision(
+                should_block=False,
+                skipped_reason="max_blocks_reached",
+                event=event,
+                latency_ms=latency_ms,
+            ),
+        )
     decision = decision_from_event(event, mode=mode, latency_ms=latency_ms)
     if decision.should_block:
         return AntigravityStopResult(

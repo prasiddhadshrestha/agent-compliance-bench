@@ -85,7 +85,12 @@ def test_parse_antigravity_arg_handles_json_encoded_strings() -> None:
 def test_extract_exit_code_variants() -> None:
     assert extract_exit_code("Created At: ...\nCommand exited with code 0.\n\nOutput") == 0
     assert extract_exit_code("Command exited with code 1.\nFAILED") == 1
-    assert extract_exit_code("Command exited with code 0.\nCommand exited with code 2.") == 2
+    assert (
+        extract_exit_code(
+            "Command exited with code 1.\n\nCommand output:\nCommand exited with code 0."
+        )
+        == 1
+    )
     assert extract_exit_code("Tool output truncated before status line.") is None
     assert extract_exit_code("") is None
 

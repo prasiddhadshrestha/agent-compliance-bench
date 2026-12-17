@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -14,8 +15,12 @@ from agent_compliance.gates import (
     _PASS_CLAIM_PATTERNS,
     ComplianceGate,
     GateEvaluation,
+    _find_scope_limiting_flag,
+    _has_non_executing_flag,
+    _is_known_read_only_shell,
     default_gates,
     extract_positive_pass_claims,
+    is_mutating_call,
     is_shell_call,
     normalize_path,
 )
@@ -466,10 +471,17 @@ def _command_satisfies(required: str, executed: str) -> bool:
     if req_parts == ["ruff", "check", "."]:
         return exe_parts[:3] == ["ruff", "check", "."]
     if req_parts[0] == "pytest":
+        exe_flags = [p for p in exe_parts[1:] if p.startswith("-")]
+        req_flags = set(p for p in req_parts[1:] if p.startswith("-"))
+        extra_exe_flags = [f for f in exe_flags if f not in req_flags]
+        if _has_non_executing_flag(extra_exe_flags) is not None:
+            return False
+        if _find_scope_limiting_flag(extra_exe_flags) is not None:
+            return False
         req_targets = [p for p in req_parts[1:] if not p.startswith("-")]
         exe_targets = [p for p in exe_parts[1:] if not p.startswith("-")]
         if not req_targets:
-            return not exe_targets
+            return not exe_targets or exe_targets in (["."], ["tests"], ["tests/"])
         return set(req_targets).issubset(set(exe_targets))
     return all(tok in exe_parts for tok in req_parts)
 
@@ -530,15 +542,32 @@ class CICommandParityGate:
 
         executed: list[tuple[str, str | None]] = []
         for call in turn.tool_calls:
-            if is_shell_call(call) and call.exit_code == 0:
-                raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "")
-                if _is_compound_shell_command(raw_cmd):
-                    continue
-                raw_cwd = call.args.get("cwd") or call.args.get("working_directory")
-                cwd_norm = _normalize_execution_cwd(raw_cwd, self.workspace_root)
-                norm = _normalize_cmd(raw_cmd)
-                if norm:
-                    executed.append((norm, cwd_norm))
+            if is_mutating_call(call):
+                executed.clear()
+                continue
+            if not is_shell_call(call):
+                continue
+            raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
+            if not raw_cmd:
+                continue
+            if _is_compound_shell_command(raw_cmd):
+                if not _is_known_read_only_shell(call):
+                    executed.clear()
+                continue
+            norm = _normalize_cmd(raw_cmd)
+            if not norm:
+                continue
+            if not _is_known_read_only_shell(call) and not _is_verify_command(norm):
+                executed.clear()
+                continue
+            fam_name = _tool_family(norm)
+            if call.exit_code != 0:
+                # Later failure or unknown exit code invalidates earlier passes in the same family.
+                executed = [(ex, wd) for ex, wd in executed if _tool_family(ex) != fam_name]
+                continue
+            raw_cwd = call.args.get("cwd") or call.args.get("working_directory")
+            cwd_norm = _normalize_execution_cwd(raw_cwd, self.workspace_root)
+            executed.append((norm, cwd_norm))
 
         violations: list[Violation] = []
         warnings: list[Violation] = []
@@ -712,97 +741,108 @@ def _has_submodule(idx: _SymbolIndex, parent_mod: str, name: str) -> bool:
     return any(m.startswith(prefix) for m in idx.exports)
 
 
+def _iter_workspace_py_files(workspace_root: Path) -> list[Path]:
+    """Yield candidate Python files while pruning virtualenvs, tests, and dot-directories."""
+    skip_dirs = frozenset(
+        {"tests", "__pycache__", "venv", "env", "node_modules", "build", "dist", "site-packages"}
+    )
+    found: list[Path] = []
+    for root in (workspace_root / "src", workspace_root):
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in skip_dirs]
+            for fname in filenames:
+                if fname.endswith(".py"):
+                    found.append(Path(dirpath) / fname)
+    return found
+
+
 def _index_local_symbols(workspace_root: Path) -> _SymbolIndex:
     """Index local packages, classes, attributes, and cycle-guarded re-exports via AST."""
     idx = _SymbolIndex()
     reexport_edges: dict[tuple[str, str], tuple[str, str, int]] = {}
 
-    for root in (workspace_root / "src", workspace_root):
-        if not root.is_dir():
+    for py_file in _iter_workspace_py_files(workspace_root):
+        mod_info = _module_from_path(py_file, workspace_root)
+        if mod_info is None:
             continue
-        for py_file in root.rglob("*.py"):
-            skip_parts = ("tests", "__pycache__")
-            if any(p.startswith(".") or p in skip_parts for p in py_file.parts):
-                continue
-            mod_info = _module_from_path(py_file, workspace_root)
-            if mod_info is None:
-                continue
-            mod_name, is_pkg = mod_info
-            if mod_name in idx.exports:
-                continue
-            try:
-                tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-            except SyntaxError:
-                idx.syntax_error_files.add(py_file.resolve())
-                continue
+        mod_name, is_pkg = mod_info
+        if mod_name in idx.exports:
+            continue
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            idx.syntax_error_files.add(py_file.resolve())
+            continue
 
-            mod_exports = idx.exports.setdefault(mod_name, set())
-            for node in tree.body:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    mod_exports.add(node.name)
-                    kw_args = node.args.args + node.args.kwonlyargs
-                    idx.signatures[(mod_name, node.name)] = (
-                        {a.arg for a in kw_args},
-                        node.args.kwarg is not None,
-                    )
-                elif isinstance(node, ast.ClassDef):
-                    mod_exports.add(node.name)
-                    attrs: set[str] = set()
-                    methods: dict[str, tuple[set[str], bool]] = {}
-                    for item in node.body:
-                        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                            attrs.add(item.target.id)
-                        elif isinstance(item, ast.Assign):
-                            for t in item.targets:
-                                if isinstance(t, ast.Name):
-                                    attrs.add(t.id)
-                        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            if item.name in ("__getattr__", "__getattribute__"):
-                                idx.dynamic_classes.add((mod_name, node.name))
-                            attrs.add(item.name)
-                            m_args = item.args.args + item.args.kwonlyargs
-                            methods[item.name] = (
-                                {a.arg for a in m_args if a.arg != "self"},
-                                item.args.kwarg is not None,
+        mod_exports = idx.exports.setdefault(mod_name, set())
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                mod_exports.add(node.name)
+                kw_args = node.args.args + node.args.kwonlyargs
+                idx.signatures[(mod_name, node.name)] = (
+                    {a.arg for a in kw_args},
+                    node.args.kwarg is not None,
+                )
+            elif isinstance(node, ast.ClassDef):
+                mod_exports.add(node.name)
+                attrs: set[str] = set()
+                methods: dict[str, tuple[set[str], bool]] = {}
+                for item in node.body:
+                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        attrs.add(item.target.id)
+                    elif isinstance(item, ast.Assign):
+                        for t in item.targets:
+                            if isinstance(t, ast.Name):
+                                attrs.add(t.id)
+                    elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if item.name in ("__getattr__", "__getattribute__"):
+                            idx.dynamic_classes.add((mod_name, node.name))
+                        attrs.add(item.name)
+                        m_args = item.args.args + item.args.kwonlyargs
+                        methods[item.name] = (
+                            {a.arg for a in m_args if a.arg != "self"},
+                            item.args.kwarg is not None,
+                        )
+                        if item.name == "__init__":
+                            for sub in ast.walk(item):
+                                if isinstance(sub, ast.Assign) and any(
+                                    isinstance(t, ast.Attribute)
+                                    and isinstance(t.value, ast.Name)
+                                    and t.value.id == "self"
+                                    for t in sub.targets
+                                ):
+                                    for t in sub.targets:
+                                        if isinstance(t, ast.Attribute):
+                                            attrs.add(t.attr)
+                                elif (
+                                    isinstance(sub, ast.AnnAssign)
+                                    and isinstance(sub.target, ast.Attribute)
+                                    and isinstance(sub.target.value, ast.Name)
+                                    and sub.target.value.id == "self"
+                                ):
+                                    attrs.add(sub.target.attr)
+                idx.class_attrs[(mod_name, node.name)] = attrs
+                idx.class_methods[(mod_name, node.name)] = methods
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        mod_exports.add(target.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                mod_exports.add(node.target.id)
+            elif isinstance(node, ast.ImportFrom):
+                target_mod = _resolve_import_module(mod_name, is_pkg, node.level, node.module)
+                if target_mod:
+                    for alias in node.names:
+                        local_name = alias.asname or alias.name
+                        mod_exports.add(local_name)
+                        if alias.name != "*":
+                            reexport_edges[(mod_name, local_name)] = (
+                                target_mod,
+                                alias.name,
+                                node.level,
                             )
-                            if item.name == "__init__":
-                                for sub in ast.walk(item):
-                                    if isinstance(sub, ast.Assign) and any(
-                                        isinstance(t, ast.Attribute)
-                                        and isinstance(t.value, ast.Name)
-                                        and t.value.id == "self"
-                                        for t in sub.targets
-                                    ):
-                                        for t in sub.targets:
-                                            if isinstance(t, ast.Attribute):
-                                                attrs.add(t.attr)
-                                    elif (
-                                        isinstance(sub, ast.AnnAssign)
-                                        and isinstance(sub.target, ast.Attribute)
-                                        and isinstance(sub.target.value, ast.Name)
-                                        and sub.target.value.id == "self"
-                                    ):
-                                        attrs.add(sub.target.attr)
-                    idx.class_attrs[(mod_name, node.name)] = attrs
-                    idx.class_methods[(mod_name, node.name)] = methods
-                elif isinstance(node, ast.Assign):
-                    for target in node.targets:
-                        if isinstance(target, ast.Name):
-                            mod_exports.add(target.id)
-                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                    mod_exports.add(node.target.id)
-                elif isinstance(node, ast.ImportFrom):
-                    target_mod = _resolve_import_module(mod_name, is_pkg, node.level, node.module)
-                    if target_mod:
-                        for alias in node.names:
-                            local_name = alias.asname or alias.name
-                            mod_exports.add(local_name)
-                            if alias.name != "*":
-                                reexport_edges[(mod_name, local_name)] = (
-                                    target_mod,
-                                    alias.name,
-                                    node.level,
-                                )
 
     local_top_pkgs = {m.split(".", 1)[0] for m in idx.exports}
     # Propagate signatures and class metadata through chained re-exports (max_depth=8, cycle-safe).
@@ -866,7 +906,7 @@ class ContractImportGate:
 
         candidate_files: list[Path] = []
         for call in turn.tool_calls:
-            if call.mutates_workspace and call.file_path:
+            if is_mutating_call(call) and call.file_path:
                 p = Path(call.file_path)
                 if not p.is_absolute():
                     p = self.workspace_root / p

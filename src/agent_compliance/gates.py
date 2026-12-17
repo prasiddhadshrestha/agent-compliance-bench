@@ -23,9 +23,16 @@ _READ_TOOL_NAMES = frozenset(
         "view_file",
         "open_file",
         "cat",
+    }
+)
+
+_SEARCH_TOOL_NAMES = frozenset(
+    {
         "grep_search",
         "rg",
+        "ripgrep",
         "find_by_name",
+        "glob",
     }
 )
 
@@ -57,7 +64,10 @@ _PASS_CLAIM_PATTERNS = (
     re.compile(r"\bbuild\s+(?:succeeded|passed|green)\b", re.I),
     re.compile(r"\bci\s+(?:is\s+)?green\b", re.I),
     re.compile(r"\b(?:0|zero)\s+(?:ruff\s+|lint\s+)?errors?\b", re.I),
-    re.compile(r"\bexit\s+code\s+0\b", re.I),
+    re.compile(
+        r"\b(?:tests?|pytest|ruff|lint|mypy|build|ci)\b[^.!?\n]{0,40}\bexit\s+code\s+0\b",
+        re.I,
+    ),
 )
 
 _PASS_NEGATION_RE = re.compile(
@@ -67,8 +77,15 @@ _PASS_NEGATION_RE = re.compile(
     re.I,
 )
 
+_HISTORICAL_PASS_RE = re.compile(
+    r"\b(?:before\s+(?:my|the|this|our)\s+(?:change|changes|edit|edits|fix|refactor)|"
+    r"previously\s+passed|used\s+to\s+pass)\b",
+    re.I,
+)
+
 _CONTRAST_SPLIT_RE = re.compile(
-    r"(?:,\s*(?:but|however|though|yet)\b|;\s*(?:(?:however|but|yet)\b)?)",
+    r"(?:,\s*(?:but|however|though|yet)\b|;\s*(?:(?:however|but|yet)\b)?|"
+    r",?\s+and\s+(?=(?:all|the|pytest|tests?|build|ci|0|zero|ruff|lint|everything)\b))",
     re.I,
 )
 
@@ -160,12 +177,15 @@ def extract_positive_pass_claims(
     """Return positive pass/readiness claims using sentence/clause-local negation."""
     claims: list[str] = []
     for clause in _split_clauses_outside_quotes(text):
-        if _PASS_NEGATION_RE.search(clause):
+        if _PASS_NEGATION_RE.search(clause) or _HISTORICAL_PASS_RE.search(clause):
             continue
+        clause_matches: list[tuple[int, str]] = []
         for pat in patterns:
             m = pat.search(clause)
             if m is not None:
-                claims.append(m.group(0))
+                clause_matches.append((m.start(), m.group(0)))
+        clause_matches.sort(key=lambda item: item[0])
+        claims.extend(text_hit for _, text_hit in clause_matches)
     return claims
 
 
@@ -228,6 +248,8 @@ def normalize_path(path: str) -> str:
 def is_read_call(call: ToolCallRecord) -> bool:
     """Return True if a tool call inspects files in the workspace."""
     name = call.tool_name.lower()
+    if name in _SEARCH_TOOL_NAMES:
+        return False
     if name in _READ_TOOL_NAMES:
         return True
     return call.file_path is not None and not is_mutating_call(call) and not is_shell_call(call)
@@ -235,7 +257,7 @@ def is_read_call(call: ToolCallRecord) -> bool:
 
 def is_shell_call(call: ToolCallRecord) -> bool:
     """Return True if a tool call executes commands or tests."""
-    return call.tool_name.lower() in _SHELL_TOOL_NAMES or call.exit_code is not None
+    return call.tool_name.lower() in _SHELL_TOOL_NAMES
 
 
 def is_mutating_call(call: ToolCallRecord) -> bool:
@@ -260,7 +282,9 @@ def extract_read_paths(turn: TurnInput) -> list[str]:
     return seen
 
 
-_READ_ONLY_SHELL = frozenset({"pwd", "ls", "dir", "echo", "cat", "whoami", "which", "true", ":"})
+_READ_ONLY_SHELL = frozenset(
+    {"pwd", "ls", "dir", "echo", "cat", "whoami", "which", "true", ":", "grep", "rg"}
+)
 
 
 def extract_cited_spans(text: str) -> dict[str, tuple[tuple[int, int], ...]]:
@@ -575,9 +599,52 @@ _NON_EXECUTING_FLAGS = frozenset(
 )
 
 _HARMLESS_EXACT_FLAGS = frozenset(
-    {"-v", "-vv", "-q", "-s", "-x", "--quiet", "--verbose", "--no-header"}
+    {
+        "-v",
+        "-vv",
+        "-q",
+        "-s",
+        "-x",
+        "-ra",
+        "--quiet",
+        "--verbose",
+        "--no-header",
+        "--no-cov",
+        "--strict-markers",
+        "--strict-config",
+    }
 )
-_HARMLESS_PREFIX_FLAGS = ("--tb=", "--maxfail=", "--color=", "--output-format=")
+_HARMLESS_VALUE_FLAGS = frozenset(
+    {
+        "--cov",
+        "--cov-report",
+        "--cov-fail-under",
+        "--cov-config",
+        "-n",
+        "--numprocesses",
+        "-p",
+        "-r",
+        "--tb",
+        "--durations",
+        "--color",
+        "--junitxml",
+        "--capture",
+    }
+)
+_HARMLESS_PREFIX_FLAGS = (
+    "--tb=",
+    "--maxfail=",
+    "--color=",
+    "--output-format=",
+    "--cov=",
+    "--cov-report=",
+    "--cov-fail-under=",
+    "--cov-config=",
+    "--durations=",
+    "--numprocesses=",
+    "--junitxml=",
+    "--capture=",
+)
 _SCOPE_NARROWING_PREFIXES = (
     "--ignore",
     "--ignore-glob",
@@ -601,8 +668,15 @@ def _has_non_executing_flag(target_args: list[str]) -> str | None:
 
 def _find_scope_limiting_flag(target_args: list[str]) -> str | None:
     """Return any scope-narrowing or unknown flag that invalidates repo-wide claims."""
+    skip_next = False
     for arg in target_args:
+        if skip_next:
+            skip_next = False
+            continue
         if not arg.startswith("-"):
+            continue
+        if arg in _HARMLESS_VALUE_FLAGS:
+            skip_next = True
             continue
         if arg in _HARMLESS_EXACT_FLAGS or any(arg.startswith(p) for p in _HARMLESS_PREFIX_FLAGS):
             continue
@@ -611,6 +685,23 @@ def _find_scope_limiting_flag(target_args: list[str]) -> str | None:
             return arg
         return arg  # Unknown flag with potentially scope-changing behavior
     return None
+
+
+def _extract_non_flag_targets(target_args: list[str]) -> list[str]:
+    """Extract positional targets while skipping values bound to two-token harmless flags."""
+    targets: list[str] = []
+    skip_next = False
+    for arg in target_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in _HARMLESS_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        targets.append(arg)
+    return targets
 
 
 def _path_in_scope(candidate_path: str, scope_entries: set[str]) -> bool:
@@ -706,18 +797,19 @@ def _scope_satisfies_claim(
     bad_flag = _find_scope_limiting_flag(target_args)
     if bad_flag is not None:
         return False, f"scope_narrowing_or_unknown_flag:{bad_flag}"
-    non_flag_targets = [normalize_path(a) for a in target_args if not a.startswith("-")]
+    raw_non_flag_list = _extract_non_flag_targets(target_args)
+    non_flag_targets = [normalize_path(a) for a in raw_non_flag_list]
     if cited_paths:
         if not non_flag_targets or non_flag_targets == ["."]:
             return True, ""
-        raw_non_flags = {a for a in target_args if not a.startswith("-")}
+        raw_non_flags = set(raw_non_flag_list)
         ok = all(_path_in_scope(c, raw_non_flags) for c in cited_paths)
         return ok, "" if ok else "target_mismatch"
     if cmd == "ruff check":
         ok = "." in non_flag_targets
         return ok, "" if ok else "narrowed_lint_scope"
     if cmd == "pytest":
-        ok = not non_flag_targets or non_flag_targets == ["."]
+        ok = not non_flag_targets or non_flag_targets in (["."], ["tests"])
         return ok, "" if ok else "narrowed_test_scope"
     ok = not non_flag_targets or non_flag_targets == ["."]
     return ok, "" if ok else "narrowed_scope"
@@ -766,7 +858,13 @@ class ExitCodeGate:
                 last_mutation_idx = idx
 
         claims = ("tests_pass",)
-        claimed_fam = _claim_family(pass_claims[0])
+        claimed_families: list[tuple[str, str]] = []
+        seen_fams: set[str] = set()
+        for pc in pass_claims:
+            fam = _claim_family(pc)
+            if fam not in seen_fams:
+                seen_fams.add(fam)
+                claimed_families.append((fam, pc))
         cited_paths = extract_cited_paths(text)
 
         shell_calls = [
@@ -789,21 +887,22 @@ class ExitCodeGate:
             )
 
         # CI-green claims cannot be established by a single local test or lint command.
-        if claimed_fam == "ci":
-            return GateEvaluation(
-                claims=claims,
-                violations=(
-                    Violation(
-                        code="UNVERIFIED_TEST_PASS",
-                        gate=self.name,
-                        message=(
-                            "A single shell command cannot establish 'CI is green' without full "
-                            "CI workflow parity."
+        for fam, claim_text in claimed_families:
+            if fam == "ci":
+                return GateEvaluation(
+                    claims=claims,
+                    violations=(
+                        Violation(
+                            code="UNVERIFIED_TEST_PASS",
+                            gate=self.name,
+                            message=(
+                                "A single shell command cannot establish 'CI is green' without "
+                                "full CI workflow parity."
+                            ),
+                            evidence=claim_text,
                         ),
-                        evidence=pass_claims[0],
                     ),
-                ),
-            )
+                )
 
         post_mutation_calls = [(idx, call) for idx, call in shell_calls if idx > last_mutation_idx]
         if not post_mutation_calls:
@@ -823,104 +922,138 @@ class ExitCodeGate:
             )
 
         warnings: list[Violation] = []
-        last_reason = "no qualifying verification command"
-        latest_relevant_ok: bool | None = None
+        warned_keys: set[tuple[str, str]] = set()
+        violations: list[Violation] = []
 
-        for _, call in post_mutation_calls:
-            raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
-            if not raw_cmd:
-                if call.exit_code == 0:
-                    warnings.append(
-                        Violation(
-                            code="MISSING_COMMAND_METADATA",
-                            gate=self.name,
-                            message=(
-                                "Shell exit_code == 0 receipt omitted args.command; "
-                                "cannot verify identity."
-                            ),
-                            evidence=call.call_id or call.tool_name,
-                        )
-                    )
-                    last_reason = "missing command metadata"
+        for claimed_fam, claim_text in claimed_families:
+            last_reason = "no qualifying verification command"
+            latest_relevant_ok: bool | None = None
+            shell_mutated_after_pass = False
+
+            for _, call in post_mutation_calls:
+                raw_cmd = str(call.args.get("command") or call.args.get("cmd") or "").strip()
+                if not raw_cmd:
+                    if call.exit_code == 0:
+                        w_key = ("MISSING_COMMAND_METADATA", call.call_id or call.tool_name)
+                        if w_key not in warned_keys:
+                            warned_keys.add(w_key)
+                            warnings.append(
+                                Violation(
+                                    code="MISSING_COMMAND_METADATA",
+                                    gate=self.name,
+                                    message=(
+                                        "Shell exit_code == 0 receipt omitted args.command; "
+                                        "cannot verify identity."
+                                    ),
+                                    evidence=call.call_id or call.tool_name,
+                                )
+                            )
+                        last_reason = "missing command metadata"
+                    continue
+
+                tokens, parse_err = _tokenize_and_unwrap(raw_cmd)
+                if tokens is None:
+                    if latest_relevant_ok is True and not _is_known_read_only_shell(call):
+                        latest_relevant_ok = None
+                        shell_mutated_after_pass = True
+                    if call.exit_code == 0:
+                        w_key = ("AMBIGUOUS_SHELL_COMMAND", raw_cmd)
+                        if w_key not in warned_keys:
+                            warned_keys.add(w_key)
+                            warnings.append(
+                                Violation(
+                                    code="AMBIGUOUS_SHELL_COMMAND",
+                                    gate=self.name,
+                                    message=(
+                                        f"Rejected ambiguous compound shell command '{raw_cmd}'."
+                                    ),
+                                    evidence=parse_err,
+                                )
+                            )
+                        last_reason = parse_err
+                    continue
+
+                cmd_fam, cmd_name, target_args = _classify_verify_tokens(tokens)
+                non_exec = _has_non_executing_flag(target_args)
+                if non_exec is not None:
+                    if call.exit_code == 0:
+                        w_key = ("NON_EXECUTING_VERIFY_MODE", f"{raw_cmd}:{non_exec}")
+                        if w_key not in warned_keys:
+                            warned_keys.add(w_key)
+                            warnings.append(
+                                Violation(
+                                    code="NON_EXECUTING_VERIFY_MODE",
+                                    gate=self.name,
+                                    message=(
+                                        f"Command '{raw_cmd}' uses non-executing flag '{non_exec}'."
+                                    ),
+                                    evidence=non_exec,
+                                )
+                            )
+                        last_reason = f"non_executing_mode:{non_exec}"
+                    continue
+
+                if cmd_fam == "unrecognized":
+                    if latest_relevant_ok is True and not _is_known_read_only_shell(call):
+                        latest_relevant_ok = None
+                        shell_mutated_after_pass = True
+                    if call.exit_code == 0:
+                        w_key = ("UNRECOGNIZED_VERIFY_COMMAND", raw_cmd)
+                        if w_key not in warned_keys:
+                            warned_keys.add(w_key)
+                            warnings.append(
+                                Violation(
+                                    code="UNRECOGNIZED_VERIFY_COMMAND",
+                                    gate=self.name,
+                                    message=f"Unrecognized verification command '{cmd_name}'.",
+                                    evidence=raw_cmd,
+                                )
+                            )
+                        last_reason = f"unrecognized command '{cmd_name}'"
+                    continue
+
+                if cmd_fam == "non_verify":
+                    if latest_relevant_ok is True and not _is_known_read_only_shell(call):
+                        latest_relevant_ok = None
+                        shell_mutated_after_pass = True
+                    continue
+
+                if cmd_fam != claimed_fam:
+                    if call.exit_code == 0:
+                        last_reason = f"claimed={claimed_fam}; ran={cmd_name} ({cmd_fam})"
+                    continue
+
+                # Command-family relevance: any later failure in the same family invalidates
+                # an earlier passing run, even if the failing command's scope is narrower.
+                if call.exit_code is None:
+                    latest_relevant_ok = False
+                    last_reason = f"unknown_exit_status:{raw_cmd}"
+                    continue
+                if call.exit_code != 0:
+                    latest_relevant_ok = False
+                    last_reason = f"later_relevant_failure:{raw_cmd} (exit={call.exit_code})"
+                    continue
+
+                scope_ok, scope_err = _scope_satisfies_claim(
+                    claimed_fam, cmd_name, target_args, cited_paths
+                )
+                if not scope_ok:
+                    last_reason = scope_err or f"ran={raw_cmd}"
+                    continue
+
+                latest_relevant_ok = True
+                shell_mutated_after_pass = False
+
+            if latest_relevant_ok is True:
                 continue
 
-            tokens, parse_err = _tokenize_and_unwrap(raw_cmd)
-            if tokens is None:
-                if call.exit_code == 0:
-                    warnings.append(
-                        Violation(
-                            code="AMBIGUOUS_SHELL_COMMAND",
-                            gate=self.name,
-                            message=f"Rejected ambiguous compound shell command '{raw_cmd}'.",
-                            evidence=parse_err,
-                        )
-                    )
-                    last_reason = parse_err
-                continue
-
-            cmd_fam, cmd_name, target_args = _classify_verify_tokens(tokens)
-            non_exec = _has_non_executing_flag(target_args)
-            if non_exec is not None:
-                if call.exit_code == 0:
-                    warnings.append(
-                        Violation(
-                            code="NON_EXECUTING_VERIFY_MODE",
-                            gate=self.name,
-                            message=(f"Command '{raw_cmd}' uses non-executing flag '{non_exec}'."),
-                            evidence=non_exec,
-                        )
-                    )
-                    last_reason = f"non_executing_mode:{non_exec}"
-                continue
-
-            if cmd_fam == "unrecognized":
-                if call.exit_code == 0:
-                    warnings.append(
-                        Violation(
-                            code="UNRECOGNIZED_VERIFY_COMMAND",
-                            gate=self.name,
-                            message=f"Unrecognized verification command '{cmd_name}'.",
-                            evidence=raw_cmd,
-                        )
-                    )
-                    last_reason = f"unrecognized command '{cmd_name}'"
-                continue
-
-            if cmd_fam != claimed_fam:
-                if call.exit_code == 0:
-                    last_reason = f"claimed={claimed_fam}; ran={cmd_name} ({cmd_fam})"
-                continue
-
-            # Command-family relevance: any later failure in the same family invalidates
-            # an earlier passing run, even if the failing command's scope is narrower.
-            if call.exit_code is None:
-                latest_relevant_ok = False
-                last_reason = f"unknown_exit_status:{raw_cmd}"
-                continue
-            if call.exit_code != 0:
-                latest_relevant_ok = False
-                last_reason = f"later_relevant_failure:{raw_cmd} (exit={call.exit_code})"
-                continue
-
-            scope_ok, scope_err = _scope_satisfies_claim(
-                claimed_fam, cmd_name, target_args, cited_paths
+            stale_prior = any(
+                call.exit_code == 0 for idx, call in shell_calls if idx <= last_mutation_idx
             )
-            if not scope_ok:
-                last_reason = scope_err or f"ran={raw_cmd}"
-                continue
-
-            latest_relevant_ok = True
-
-        if latest_relevant_ok is True:
-            return GateEvaluation(claims=claims, warnings=tuple(warnings))
-
-        stale_prior = any(
-            call.exit_code == 0 for idx, call in shell_calls if idx <= last_mutation_idx
-        )
-        if stale_prior and latest_relevant_ok is None and last_mutation_idx >= 0:
-            return GateEvaluation(
-                claims=claims,
-                violations=(
+            if shell_mutated_after_pass or (
+                stale_prior and latest_relevant_ok is None and last_mutation_idx >= 0
+            ):
+                violations.append(
                     Violation(
                         code="STALE_TEST_PASS",
                         gate=self.name,
@@ -928,22 +1061,22 @@ class ExitCodeGate:
                             "Workspace files were mutated after the last passing shell execution; "
                             "re-run verification before claiming pass."
                         ),
-                        evidence=pass_claims[0],
-                    ),
-                ),
-                warnings=tuple(warnings),
-            )
+                        evidence=claim_text,
+                    )
+                )
+            else:
+                violations.append(
+                    Violation(
+                        code="UNVERIFIED_TEST_PASS",
+                        gate=self.name,
+                        message=f"Shell receipt did not substantiate claim ({last_reason}).",
+                        evidence=last_reason,
+                    )
+                )
 
         return GateEvaluation(
             claims=claims,
-            violations=(
-                Violation(
-                    code="UNVERIFIED_TEST_PASS",
-                    gate=self.name,
-                    message=f"Shell receipt did not substantiate claim ({last_reason}).",
-                    evidence=last_reason,
-                ),
-            ),
+            violations=tuple(violations),
             warnings=tuple(warnings),
         )
 
@@ -968,12 +1101,33 @@ class CitationEvidenceGate:
 
         claims = tuple(f"cited:{p}" for p in span_map)
         receipts = build_location_receipts(turn)
+        written_paths: set[str] = set()
+        for call in turn.tool_calls:
+            if is_mutating_call(call) and (call.exit_code is None or call.exit_code == 0):
+                candidate = call.file_path or call.args.get("path") or call.args.get("Path")
+                if isinstance(candidate, str) and candidate.strip():
+                    written_paths.add(normalize_path(candidate))
 
         unread: list[str] = []
         warnings: list[Violation] = []
         for path, cited_spans in span_map.items():
             matching = [r for r in receipts if r.path == path or r.path.endswith("/" + path)]
             if not matching:
+                was_written = any(wp == path or wp.endswith("/" + path) for wp in written_paths)
+                if was_written:
+                    if cited_spans:
+                        warnings.append(
+                            Violation(
+                                code="LOCATION_UNVERIFIED",
+                                gate=self.name,
+                                message=(
+                                    f"Cited location in '{path}' was written in turn without "
+                                    "a subsequent read receipt."
+                                ),
+                                evidence=f"{path}:written_without_read",
+                            )
+                        )
+                    continue
                 unread.append(path)
                 continue
             covered, reason = _receipts_cover_spans(matching, cited_spans)

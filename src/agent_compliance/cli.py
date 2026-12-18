@@ -18,6 +18,7 @@ from agent_compliance.eval_harness import (
 )
 from agent_compliance.hooks import run_antigravity_stop_hook
 from agent_compliance.mcp_server import ComplianceMCPServer
+from agent_compliance.pdf_reader import parse_page_range, read_pdf_pages
 from agent_compliance.schemas import EnforcementAction, EnforcementMode, TurnInput
 from agent_compliance.verifier import ComplianceVerifier
 
@@ -150,6 +151,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--input",
         default=None,
         help="Optional path to a Stop hook JSON payload file (defaults to stdin).",
+    )
+
+    pdf_p = sub.add_parser(
+        "read-pdf",
+        help="Read PDF pages with structured ACB_PDF_RECEIPT headers (requires --extra pdf).",
+    )
+    pdf_p.add_argument("path", help="Path to the PDF file to read.")
+    pdf_p.add_argument(
+        "--pages",
+        default=None,
+        help="1-based inclusive page or range, e.g. '5' or '1-20'.",
+    )
+    pdf_p.add_argument(
+        "--max-pages",
+        type=int,
+        default=20,
+        help="Max pages to read when --pages is omitted (default: 20).",
     )
     return parser
 
@@ -331,6 +349,24 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result.output))
             return 0
         return 1
+
+    if args.command == "read-pdf":
+        try:
+            if args.pages:
+                start_p, end_p = parse_page_range(args.pages)
+            else:
+                start_p, end_p = 1, None
+            pdf_res = read_pdf_pages(
+                args.path,
+                start_page=start_p,
+                end_page=end_p,
+                max_pages=args.max_pages,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(pdf_res.format_output())
+        return 0
 
     return 1
 

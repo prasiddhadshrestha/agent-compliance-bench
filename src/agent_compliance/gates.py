@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Literal, Protocol
 
 from agent_compliance.schemas import (
     ClaimReference,
@@ -339,6 +339,8 @@ def _is_known_read_only_shell(call: ToolCallRecord) -> bool:
         return True
     if head == "git" and len(toks) >= 2 and toks[1].lower() in ("status", "log", "diff", "show"):
         return True
+    if head == "acb" and len(toks) >= 2 and toks[1].lower() == "read-pdf":
+        return True
     fam, _, targs = _classify_verify_tokens(toks)
     if fam == "lint":
         return not any(a.split("=", 1)[0] in _MUTATING_LINT_FLAGS for a in targs)
@@ -424,6 +426,9 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                 else:
                     byte_malformed = True
 
+            raw_unit = str(args.get("coverage_unit", "lines")).lower()
+            cov_unit: Literal["lines", "pages"] = "pages" if raw_unit == "pages" else "lines"
+
             has_start = "StartLine" in args or "start_line" in args
             has_end = "EndLine" in args or "end_line" in args
             s_line = args.get("StartLine", args.get("start_line"))
@@ -459,6 +464,7 @@ def build_location_receipts(turn: TurnInput) -> list[LocationReceipt]:
                             byte_start=byte_start,
                             byte_end=byte_end,
                             total_bytes=total_bytes,
+                            coverage_unit=cov_unit,
                         )
                     )
                 else:
@@ -1399,7 +1405,7 @@ _DELIVERABLE_FULFILLMENT_RE = re.compile(
     re.I,
 )
 
-_LINE_SCOPE_RE = re.compile(r"\blines?\s+(\d+)\s*(?:-|–|—|\bto\b)\s*(\d+)\b", re.I)
+_LINE_SCOPE_RE = re.compile(r"\b(?:lines?|pages?)\s+(\d+)\s*(?:-|–|—|\bto\b)\s*(\d+)\b", re.I)
 _QUOTED_EXAMPLE_RE = re.compile(r'"[^"]*"|`[^`]*`')
 
 
@@ -1698,6 +1704,16 @@ class PartialReadGate:
                 else:
                     unresolved_byte_gaps.append((0, b_total, merged_b, b_gaps))
 
+            unit_label = (
+                "pages"
+                if any(
+                    not r.is_opaque_binary
+                    and r.location_type != "ambiguous_range"
+                    and r.coverage_unit == "pages"
+                    for r in active
+                )
+                else "lines"
+            )
             merged_lines = _merge_inclusive(raw_line_intervals)
             conflicting_line_spans = [
                 (s_l, e_l) for (s_l, e_l) in conflicting_byte_ranges if s_l >= 1 and e_l >= s_l
@@ -1779,9 +1795,9 @@ class PartialReadGate:
                         gate=self.name,
                         message=(
                             f"File: {target}\n"
-                            f"Required: lines {req_s}-{req_e}\n"
-                            f"Observed: lines {_fmt_intervals(merged_lines)}\n"
-                            f"Gap: lines {_fmt_intervals(gaps)}\n"
+                            f"Required: {unit_label} {req_s}-{req_e}\n"
+                            f"Observed: {unit_label} {_fmt_intervals(merged_lines)}\n"
+                            f"Gap: {unit_label} {_fmt_intervals(gaps)}\n"
                             f"Coverage: {pct:.1f}%"
                         ),
                         evidence=f"{target}:gap={_fmt_intervals(gaps)}",
@@ -1861,9 +1877,9 @@ class PartialReadGate:
                         gate=self.name,
                         message=(
                             f"File: {target}\n"
-                            f"Required: lines 1-{total_lines}\n"
-                            f"Observed: lines {_fmt_intervals(merged_lines)}\n"
-                            f"Gap: lines {_fmt_intervals(gaps)}\n"
+                            f"Required: {unit_label} 1-{total_lines}\n"
+                            f"Observed: {unit_label} {_fmt_intervals(merged_lines)}\n"
+                            f"Gap: {unit_label} {_fmt_intervals(gaps)}\n"
                             f"Coverage: {pct:.1f}%"
                         ),
                         evidence=f"{target}:gap={_fmt_intervals(gaps)}",

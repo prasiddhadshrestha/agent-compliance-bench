@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from agent_compliance.gates import normalize_path
+from agent_compliance.gates import _tokenize_and_unwrap, normalize_path
 from agent_compliance.hooks.base import (
     HookDecision,
     decision_from_event,
@@ -31,6 +31,9 @@ _PARTIAL_READ_RE = re.compile(
     r"Showing bytes (\d+)-(\d+) of (\d+)"
 )
 _BINARY_FILE_RE = re.compile(r"Showing binary file of type\s+\S+", re.I)
+_PDF_RECEIPT_RE = re.compile(
+    r"^ACB_PDF_RECEIPT\s+path=(\S+)\s+pages=(\d+)-(\d+)\s+total_pages=(\d+)\s*$"
+)
 _STEP_ERROR_MARKER = "Encountered error in step execution:"
 _READ_SUCCESS_MARKERS = (
     "Showing lines ",
@@ -159,6 +162,35 @@ def _classify_write_outcome(response_content: str | None) -> int | None:
     return None
 
 
+def _parse_verified_pdf_receipt(
+    cmd: str, response_content: str | None, exit_code: int | None, cwd: str | None
+) -> tuple[str, int, int, int] | None:
+    """Parse ACB_PDF_RECEIPT only from an unchained `acb read-pdf` exit-0 invocation."""
+    if exit_code != 0 or not response_content or not cmd.strip():
+        return None
+    toks, parse_err = _tokenize_and_unwrap(cmd)
+    if not toks or parse_err:
+        return None
+    if len(toks) < 2 or toks[0].lower() != "acb" or toks[1].lower() != "read-pdf":
+        return None
+    body = (
+        response_content.split("\nCommand output:", 1)[1]
+        if "\nCommand output:" in response_content
+        else response_content
+    )
+    first_line = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+    match = _PDF_RECEIPT_RE.match(first_line)
+    if not match:
+        return None
+    rel_path = _relativize_path(match.group(1), cwd)
+    if not rel_path:
+        return None
+    s_page, e_page, t_pages = int(match.group(2)), int(match.group(3)), int(match.group(4))
+    if not (1 <= s_page <= e_page <= t_pages):
+        return None
+    return rel_path, s_page, e_page, t_pages
+
+
 def _build_tool_record(
     tool_name: str,
     decoded_args: dict[str, Any],
@@ -174,6 +206,28 @@ def _build_tool_record(
             or decoded_args.get("cmd")
             or ""
         )
+        shell_exit = extract_exit_code(response_content) if response_content is not None else None
+        pdf_receipt = _parse_verified_pdf_receipt(cmd, response_content, shell_exit, cwd)
+        if pdf_receipt is not None:
+            pdf_rel_path, s_page, e_page, t_pages = pdf_receipt
+            return (
+                ToolCallRecord(
+                    tool_name="read_file",
+                    args={
+                        "path": pdf_rel_path,
+                        "StartLine": s_page,
+                        "EndLine": e_page,
+                        "total_lines": t_pages,
+                        "truncated": False,
+                        "coverage_unit": "pages",
+                    },
+                    exit_code=0,
+                    file_path=pdf_rel_path,
+                    mutates_workspace=False,
+                    call_id=call_id,
+                ),
+                pdf_rel_path,
+            )
         shell_args: dict[str, Any] = {"command": cmd}
         if cwd:
             shell_args["cwd"] = "."
@@ -181,9 +235,7 @@ def _build_tool_record(
             ToolCallRecord(
                 tool_name="run_command",
                 args=shell_args,
-                exit_code=(
-                    extract_exit_code(response_content) if response_content is not None else None
-                ),
+                exit_code=shell_exit,
                 file_path=None,
                 mutates_workspace=False,
                 call_id=call_id,

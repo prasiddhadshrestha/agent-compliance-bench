@@ -111,6 +111,7 @@ class LocationReceipt:
     byte_end: int | None = None
     total_bytes: int | None = None
     is_opaque_binary: bool = False
+    coverage_unit: Literal["lines", "pages"] = "lines"
 
 
 @dataclass(frozen=True)

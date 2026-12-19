@@ -23,7 +23,7 @@ Full system map, gate contracts, and open backlog: [docs/ARCHITECTURE.md](docs/A
 | :--- | :--- | :--- | :--- |
 | **Module A (`src/agent_compliance/`)** | Zero-LLM Verifier Gates (`ExitCodeGate`, `CitationEvidenceGate`, `PartialReadGate`, `ContextBloatGate`, `PremiseFlipGate`, `CICommandParityGate`, `ContractImportGate`), `LocationReceipt` + `EvidenceSource` provenance, JSONL logger, CLI (`--workspace`), MCP stdio server | Implemented (`v0.4.0`) | [docs/V0_1_1_IMPLEMENTATION_SPEC.md](docs/V0_1_1_IMPLEMENTATION_SPEC.md) |
 | **Module A Lifecycle Hooks (`src/agent_compliance/hooks/`)** | Host-agnostic hook runner + Antigravity native `Stop` hook adapter (`acb hook antigravity`), `HOST_CAPTURED` transcript parser, 0-based `executionNum` loop guard (`--max-blocks`), clause-local negation | Implemented (`v0.3.0`) | [docs/RFC-001.md](docs/RFC-001.md) |
-| **Module B (`benchmark.py` + `eval_harness.py`)** | Tiered synthetic benchmark (`--tier basic\|hard\|all`) + real-context A/B eval (`--real-context`, `--rule-placement`, `OllamaClient` `num_ctx`, warning telemetry) | Implemented (`v0.2.0`) | [BUILD_CONTRACT.md](BUILD_CONTRACT.md) |
+| **Module B (`benchmark.py` + `eval_harness.py`)** | Tiered synthetic benchmark (`--tier basic\|hard\|all`) + real-context A/B eval (`--real-context`, `--rule-placement`, `OllamaClient` `num_ctx`, warning telemetry) | Implemented (`v0.2.0`) | [docs/v0.2-scope.md](docs/v0.2-scope.md) |
 
 ## Quickstart
 

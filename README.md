@@ -2,7 +2,17 @@
 
 [![CI](https://github.com/prasiddhadshrestha/agent-compliance-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/prasiddhadshrestha/agent-compliance-bench/actions/workflows/ci.yml)
 
-Deterministic **guarddog middleware** that protects users from unsupported claims made by AI coding and execution agents.
+A rule-based checker that runs when an AI coding agent says it's done, and flags claims ("tests pass", "read the whole file") that the agent's own tool log doesn't support.
+
+```text
+Agent says: "All tests pass."
+Tool log:   run_command("pytest; ruff check .") -> exit_code 0
+acb verify --mode strict -> exit 2
+  enforcement_action: BLOCK_AND_RETRY
+  violations:         ["UNVERIFIED_TEST_PASS"]
+  warnings:           ["AMBIGUOUS_SHELL_COMMAND"]
+  ExitCodeGate:       "Shell receipt did not substantiate claim (ambiguous_shell_operator)."
+```
 
 **Status:** v0.4.3 Implemented (PASSIVE default across Python/CLI/MCP/Hooks, explicit STRICT opt-in, `provenance_verified=False`)
 
@@ -13,7 +23,7 @@ Plain-text rule files (`AGENTS.md`, `.cursorrules`) rely on probabilistic instru
 - **Scope drift:** Running `ruff check src` passes locally while GitHub CI checks the whole repo (`ruff check .`).
 - **Stale evidence:** Editing a file after reading or testing it invalidates the earlier check.
 
-agent-compliance-bench moves these invariants out of prompt text and into a zero-LLM deterministic guarddog at the **turn boundary**, logging evaluated turns via one shared JSON Lines schema (`TurnAuditEvent`).
+agent-compliance-bench moves these invariants out of prompt text and into a checker that uses no LLM and runs when the agent ends its turn, logging evaluated turns via one shared JSON Lines schema (`TurnAuditEvent`).
 
 ## Architecture
 
@@ -101,8 +111,6 @@ Validated across 31 author-curated synthetic turn fixtures (16 basic + 15 hard a
 | Metric | Fixture Suite Result |
 | :--- | :--- |
 | Exact Case Match | 16 / 16 (basic) and 31 / 31 (`--tier all`) |
-| Fixture Precision / Recall / F1 | 1.000 / 1.000 / 1.000 (author-curated regression fixtures) |
-| Fixture False Positive Rate | 0.000 |
 | Synthetic Gate Latency (`--tier all`, 50 iters) | `p50 ~0.3 ms/turn` / `p95 ~10.8 ms/turn` (gates only; excludes full-transcript hook I/O) |
 | Unit Tests & Coverage | 165 / 165 passed (`pytest -v --cov=src`, 90.2% coverage) |
 

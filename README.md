@@ -14,7 +14,7 @@ acb verify --mode strict -> exit 2
   ExitCodeGate:       "Shell receipt did not substantiate claim (ambiguous_shell_operator)."
 ```
 
-**Status:** v0.4.3 Implemented (PASSIVE default across Python/CLI/MCP/Hooks, explicit STRICT opt-in, `provenance_verified=False`)
+**Status:** v0.4.3. Logs flagged claims by default across Python, CLI, MCP, and Stop hooks; blocking mode is opt-in. Local transcript checks are not cryptographically signed.
 
 ## Why This Exists
 

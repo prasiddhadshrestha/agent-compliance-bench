@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from agent_compliance.gates import normalize_path
 from agent_compliance.hooks.base import (
@@ -26,12 +27,16 @@ from agent_compliance.schemas import (
 _EXIT_CODE_RE = re.compile(r"Command exited with code (-?\d+)\.")
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _SHOWING_LINES_RE = re.compile(r"Showing lines (\d+)-(\d+) of (\d+)")
+_VIEW_FILE_PATH_RE = re.compile(r"File Path:\s*`?([^\s`\r\n]+)`?")
+_VIEW_FILE_TOTAL_RE = re.compile(r"Total Lines:\s*(\d+)")
+_VIEW_FILE_RANGE_RE = re.compile(r"Showing lines (\d+) to (\d+)")
 _PARTIAL_READ_RE = re.compile(
     r"Partial read \(lines (\d+)-(\d+) of (\d+)\)\.\s*"
     r"Showing bytes (\d+)-(\d+) of (\d+)"
 )
 _BINARY_FILE_RE = re.compile(r"Showing binary file of type\s+\S+", re.I)
 _STEP_ERROR_MARKER = "Encountered error in step execution:"
+_TOOL_RESPONSE_TYPES = frozenset({"GENERIC", "VIEW_FILE", "CODE_ACTION"})
 _READ_SUCCESS_MARKERS = (
     "Showing lines ",
     "Partial read (",
@@ -198,6 +203,15 @@ def _build_tool_record(
             or decoded_args.get("path")
             or decoded_args.get("file_path")
         )
+        if not raw_path and response_content:
+            fp_m = _VIEW_FILE_PATH_RE.search(response_content)
+            if fp_m:
+                extracted = fp_m.group(1).strip()
+                if extracted.startswith("file:///"):
+                    extracted = unquote(extracted[len("file:///") :])
+                    if re.match(r"^/[A-Za-z]:/", extracted):
+                        extracted = extracted[1:]
+                raw_path = extracted
         rel_path = _relativize_path(raw_path, cwd)
         read_args: dict[str, Any] = {}
         if rel_path:
@@ -229,6 +243,14 @@ def _build_tool_record(
                 read_args["truncated"] = False
             elif _BINARY_FILE_RE.search(response_content):
                 read_args["is_opaque_binary"] = True
+            else:
+                vf_tot = _VIEW_FILE_TOTAL_RE.search(response_content)
+                vf_rng = _VIEW_FILE_RANGE_RE.search(response_content)
+                if vf_tot and vf_rng:
+                    read_args["StartLine"] = int(vf_rng.group(1))
+                    read_args["EndLine"] = int(vf_rng.group(2))
+                    read_args["total_lines"] = int(vf_tot.group(1))
+                    read_args["truncated"] = False
         return (
             ToolCallRecord(
                 tool_name="read_file",
@@ -342,7 +364,7 @@ def _parse_antigravity_turn_segments_with_writes(
                 j = i + 1
                 while j < len(steps) and len(responses) < len(raw_tcs):
                     nxt = steps[j]
-                    if nxt.get("type") != "GENERIC":
+                    if nxt.get("type") not in _TOOL_RESPONSE_TYPES:
                         break
                     responses.append(str(nxt.get("content", "")))
                     j += 1

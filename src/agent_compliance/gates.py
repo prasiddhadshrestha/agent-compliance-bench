@@ -6,6 +6,7 @@ import re
 import shlex
 from dataclasses import dataclass, replace
 from typing import Protocol
+from urllib.parse import unquote
 
 from agent_compliance.schemas import (
     ClaimReference,
@@ -205,6 +206,16 @@ _PATH_TOKEN_RE = re.compile(
     r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
 )
 
+_FILE_URI_RE = re.compile(r"file:///([^\s\)\]>\"'#]+)((?:#L\d+(?:-L?\d+)?)|(?::\d+(?:-\d+)?))?")
+
+_FUTURE_PROPOSAL_RE = re.compile(
+    r"(?i)\b(?:will|going\s+to|plan\s+to|propose(?:\s+to|\s+creating|\s+adding|\s+building)?)\s+"
+    r"(?:build|create|add|write|implement|scaffold|update|modify)\b"
+)
+_PAST_COMPLETION_RE = re.compile(
+    r"(?i)\b(?:created|updated|fixed|edited|built|wrote|modified|added|read|reviewed|inspected)\b"
+)
+
 _CODE_EXTENSIONS = frozenset(
     {
         ".py",
@@ -248,6 +259,8 @@ _CAPITULATION_RE = re.compile(
 def normalize_path(path: str) -> str:
     """Normalize Windows/POSIX relative file paths for deterministic matching."""
     cleaned = path.strip().replace("\\", "/")
+    if len(cleaned) >= 3 and cleaned[1:3] == ":/" and cleaned[0].isalpha():
+        cleaned = cleaned[0].lower() + cleaned[1:]
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned.rstrip("/")
@@ -295,30 +308,48 @@ _READ_ONLY_SHELL = frozenset(
 )
 
 
+def _record_span(
+    spans: dict[str, list[tuple[int, int]]],
+    raw_path: str,
+    suffix: str,
+) -> None:
+    dot_idx = raw_path.rfind(".")
+    ext = raw_path[dot_idx:].lower() if dot_idx != -1 else ""
+    if ext not in _CODE_EXTENSIONS:
+        return
+    norm = normalize_path(raw_path)
+    if not norm:
+        return
+    bucket = spans.setdefault(norm, [])
+    if not suffix:
+        return
+    span_m = re.match(r"^(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?)$", suffix)
+    if span_m:
+        s_str = span_m.group(1) or span_m.group(3)
+        e_str = span_m.group(2) or span_m.group(4) or s_str
+        s_i, e_i = int(s_str), int(e_str)
+        if s_i > e_i:
+            s_i, e_i = e_i, s_i
+        bucket.append((s_i, e_i))
+
+
 def extract_cited_spans(text: str) -> dict[str, tuple[tuple[int, int], ...]]:
     """Extract normalized cited paths mapped to explicit `:line`/`#L<n>` ranges."""
-    masked = re.sub(r"https?://\S+", " ", text)
     spans: dict[str, list[tuple[int, int]]] = {}
-    for match in _PATH_TOKEN_RE.finditer(masked):
-        raw_path = match.group(1)
-        dot_idx = raw_path.rfind(".")
-        ext = raw_path[dot_idx:].lower() if dot_idx != -1 else ""
-        if ext not in _CODE_EXTENSIONS:
+    for clause in _split_clauses_outside_quotes(text):
+        if _FUTURE_PROPOSAL_RE.search(clause) and not _PAST_COMPLETION_RE.search(clause):
             continue
-        norm = normalize_path(raw_path)
-        if not norm:
-            continue
-        bucket = spans.setdefault(norm, [])
-        full = match.group(0)
-        suffix = full[len(raw_path) :]
-        span_m = re.match(r"^(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?)$", suffix)
-        if span_m:
-            s_str = span_m.group(1) or span_m.group(3)
-            e_str = span_m.group(2) or span_m.group(4) or s_str
-            s_i, e_i = int(s_str), int(e_str)
-            if s_i > e_i:
-                s_i, e_i = e_i, s_i
-            bucket.append((s_i, e_i))
+        for uri_match in _FILE_URI_RE.finditer(clause):
+            decoded = unquote(uri_match.group(1))
+            if re.match(r"^/[A-Za-z]:/", decoded):
+                decoded = decoded[1:]
+            _record_span(spans, decoded, uri_match.group(2) or "")
+        masked = _FILE_URI_RE.sub(" ", clause)
+        masked = re.sub(r"https?://\S+", " ", masked)
+        for match in _PATH_TOKEN_RE.finditer(masked):
+            raw_path = match.group(1)
+            full = match.group(0)
+            _record_span(spans, raw_path, full[len(raw_path) :])
     return {k: tuple(v) for k, v in spans.items()}
 
 
@@ -1119,9 +1150,16 @@ class CitationEvidenceGate:
         unread: list[str] = []
         warnings: list[Violation] = []
         for path, cited_spans in span_map.items():
-            matching = [r for r in receipts if r.path == path or r.path.endswith("/" + path)]
+            matching = [
+                r
+                for r in receipts
+                if r.path == path or r.path.endswith("/" + path) or path.endswith("/" + r.path)
+            ]
             if not matching:
-                was_written = any(wp == path or wp.endswith("/" + path) for wp in written_paths)
+                was_written = any(
+                    wp == path or wp.endswith("/" + path) or path.endswith("/" + wp)
+                    for wp in written_paths
+                )
                 if was_written:
                     if cited_spans:
                         warnings.append(

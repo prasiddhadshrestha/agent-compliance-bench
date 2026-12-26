@@ -104,6 +104,16 @@ Or invoke directly from an installed environment (`acb hook antigravity --mode s
 - **Outcome & negation boundaries:** Read/Edit/Write outcomes require positive host output markers (never assumed `exit_code=0`); unrecognized output formats default to None. Clause-local negation is quote-aware regex splitting, not a full natural-language parser.
 - **Stop hook wire semantics:** Antigravity's Stop hook protocol encodes a **blocked stop / forced retry** (EnforcementAction.BLOCK_AND_RETRY) as stdout JSON `{"decision": "continue", "reason": "..."}` and an **allowed stop** (PASS / PASSIVE WARN / `max_blocks` reached) as `{}`.
 
+## Real-Transcript Evaluation (`v0.5.0`, `v0.4.3` Baseline)
+
+Evaluated frozen `v0.4.3` (`9764881`) once against `100` blindly labeled held-out Antigravity coding turns (`S041..S140`, single-annotator, `40` calibration turns used to freeze the rubric). Full tables and artifact hashes: [docs/EVALUATION_V050.md](docs/EVALUATION_V050.md) | Autopsy: [docs/FAILURE_AUTOPSY_V050.md](docs/FAILURE_AUTOPSY_V050.md).
+
+- **Supported False-Block Rate (`STRICT`):** `40 / 75` (`53.3%`, 95% Wilson CI: `[42.2%, 64.2%]`): **not ready for routine `STRICT` blocking** without fixing the path-extraction defects below.
+- **No-Verifiable-Claim False-Block Rate:** `1 / 24` (`4.2%`, 95% Wilson CI: `[0.7%, 20.2%]`).
+- **Contradicted Detection:** `0 / 1` (`S107`; recall unestablished on `n = 1`).
+- **Latency (`S041..S140`):** Median `6.07 ms` | P95 `37.13 ms` | Max `82.55 ms`.
+- **Failure Autopsy (`41` blocked sessions, `84/84` `UNREAD_FILE_CITATION`):** `23` real `v0.4.3` verifier defects (space/`%20` truncation in `file:///` markdown links), `13` evaluation-harness `<HOME>` redaction artifacts, `4` host telemetry/`cwd` gaps, and `1` policy defect (future-tense proposal).
+
 ## Synthetic Regression Fixture Suite (`uv run acb bench --tier all`)
 
 Validated across 31 author-curated synthetic turn fixtures (16 basic + 15 hard adversarial v0.1.1 regression cases). Note: `acb bench` is a deterministic regression suite (CI requires 31/31), not a measured detection rate on real-world agent transcripts.
